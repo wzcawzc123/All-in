@@ -601,6 +601,92 @@ public class GatewayServer extends NanoHTTPD {
         return new JSONObject().put("ok",true).put("provider","raccoon").put("id",match.optString("id"))
                 .put("existing",existing).put("message",existing?"Raccoon account updated":"Raccoon account added");
     }
+    /** 用账号里已保存的 JWT 重新换取 csk_ 网关 Key，供“刷新倍率与额度”等场景使用。 */
+    private synchronized JSONObject refreshCroliKey() throws Exception {
+        if(backupRetired || stopping) throw new IOException("Gateway unavailable");
+        JSONObject copy=new JSONObject(configJson.toString());
+        JSONObject provider=null;
+        JSONArray providers=copy.optJSONArray("providers");
+        for(int i=0;providers!=null && i<providers.length();i++) {
+            JSONObject p=providers.optJSONObject(i);
+            if(p!=null && "croli".equals(p.optString("id"))) { provider=p; break; }
+        }
+        if(provider==null) throw new IOException("Croli provider missing");
+        JSONArray accounts=provider.optJSONArray("accounts");
+        if(accounts==null || accounts.length()==0) throw new IOException("Croli account missing");
+        JSONArray keys=provider.optJSONArray("keys");
+        if(keys==null) { keys=new JSONArray(); provider.put("keys",keys); }
+        int updated=0, failed=0;
+        for(int i=0;i<accounts.length();i++) {
+            JSONObject a=accounts.optJSONObject(i);
+            if(a==null) continue;
+            String jwt=a.optString("jwt","").trim();
+            if(jwt.isEmpty()) { failed++; continue; }
+            try {
+                String key=CroliAuth.relayKey(jwt);
+                if(key.isEmpty()) { failed++; continue; }
+                a.put("key",key).put("token",key).put("access",key);
+                boolean found=false;
+                for(int k=0;k<keys.length();k++) if(key.equals(keys.optString(k,""))) { found=true; break; }
+                if(!found) keys.put(key);
+                updated++;
+            } catch(Exception perAccount) { failed++; }
+        }
+        if(updated>0) persistConfigStrict(copy);
+        return new JSONObject().put("ok",true).put("updated",updated).put("failed",failed);
+    }
+
+    /** Croli 账号入池：jwt 用于签到/额度，key(csk_) 用于聊天；同一 uid 视为同一账号做覆盖。 */
+    private synchronized JSONObject addCroliOAuthAccount(JSONObject request) throws Exception {
+        if(backupRetired || stopping) throw new IOException("Gateway unavailable");
+        String jwt=request.optString("jwt","").trim();
+        String refresh=request.optString("refresh","").trim();
+        String key=request.optString("key","").trim();
+        String uid=request.optString("uid","").trim();
+        String name=request.optString("name","").trim();
+        long expires=request.optLong("expires",0L);
+        if(jwt.isEmpty() || jwt.length()>16384 || refresh.length()>8192 || key.length()>512
+                || uid.length()>512 || name.length()>512)
+            throw new IllegalArgumentException("Invalid Croli credentials");
+        if(jwt.matches("(?s).*[\\x00-\\x20\\x7f].*") || key.matches("(?s).*\\s.*"))
+            throw new IllegalArgumentException("Invalid Croli credentials");
+        JSONObject copy=new JSONObject(configJson.toString());
+        JSONObject provider=null;
+        JSONArray providers=copy.optJSONArray("providers");
+        for(int i=0;providers!=null && i<providers.length();i++) {
+            JSONObject p=providers.optJSONObject(i);
+            if(p!=null && "croli".equals(p.optString("id"))) { if(provider!=null) throw new IOException("duplicate provider"); provider=p; }
+        }
+        if(provider==null) throw new IOException("Croli provider missing");
+        if(!provider.optBoolean("enabled",true)) provider.put("enabled",true);
+        JSONArray accounts=provider.optJSONArray("accounts");
+        if(accounts==null) { accounts=new JSONArray(); provider.put("accounts",accounts); }
+        JSONObject match=null;
+        for(int i=0;i<accounts.length();i++) {
+            JSONObject a=accounts.optJSONObject(i);
+            if(a!=null && !uid.isEmpty() && uid.equals(a.optString("uid",""))) { match=a; break; }
+        }
+        boolean existing=match!=null;
+        if(!existing) {
+            match=new JSONObject().put("id","croli_"+java.util.UUID.randomUUID().toString()).put("enabled",true)
+                    .put("addedAt",System.currentTimeMillis());
+            accounts.put(match);
+        }
+        match.put("type","oauth").put("uid",uid).put("name",name.isEmpty()?uid:name)
+                .put("jwt",jwt).put("refresh",refresh).put("expires",expires).put("lastRefresh",0L);
+        if(key.isEmpty()) { match.remove("key"); match.remove("token"); match.remove("access"); }
+        else match.put("key",key).put("token",key).put("access",key);
+        JSONArray keys=provider.optJSONArray("keys");
+        if(keys==null) { keys=new JSONArray(); provider.put("keys",keys); }
+        if(!key.isEmpty()) {
+            boolean found=false;
+            for(int i=0;i<keys.length();i++) if(key.equals(keys.optString(i,""))) { found=true; break; }
+            if(!found) keys.put(key);
+        }
+        persistConfigStrict(copy);
+        return new JSONObject().put("ok",true).put("provider","croli").put("id",match.optString("id"))
+                .put("existing",existing).put("hasKey",!key.isEmpty());
+    }
     private synchronized JSONObject accountSnapshot(String provider,String id) throws Exception {
         JSONObject p=getProviderById(provider); if(p==null || !p.optBoolean("enabled",true)) return null;
         JSONArray accounts=p.optJSONArray("accounts"); JSONObject found=null;
@@ -3548,7 +3634,7 @@ public class GatewayServer extends NanoHTTPD {
             models.put(model,clean);
         }
         JSONArray results=new JSONArray(), accounts=provider.optJSONArray("accounts");
-        boolean supported=java.util.Arrays.asList("codex","qoder_cn","cline","github-copilot","catpaw","raccoon","trae-cn","minimax-code","loomy","workbuddy","workbuddy-ai","doubao","doubao-web").contains(id);
+        boolean supported=java.util.Arrays.asList("codex","qoder_cn","cline","github-copilot","catpaw","raccoon","trae-cn","minimax-code","loomy","workbuddy","workbuddy-ai","doubao","doubao-web","croli").contains(id);
         for(int i=0;accounts!=null && i<accounts.length();i++) {
             if(Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
             JSONObject a=accounts.optJSONObject(i); if(!qoderEnabled(a)) continue;
@@ -8821,6 +8907,22 @@ public class GatewayServer extends NanoHTTPD {
                 try { return jsonResponse(addRaccoonOAuthAccount(new JSONObject(rawBody))); }
                 catch(IllegalArgumentException invalid) { return errorResponse(400,"Invalid Raccoon OAuth account"); }
                 catch(Exception failure) { return errorResponse(409,"Raccoon account changed or could not be saved"); }
+            }
+            // Croli：用已保存的账号 JWT 重新换取网关 Key（不重新登录）。
+            if("/api/auth/croli/refresh-key".equals(uri)) {
+                if(!"POST".equalsIgnoreCase(method)) return errorResponse(405,"POST required");
+                if(!isLocalRequest(session)) return errorResponse(403,"Loopback only");
+                try { return jsonResponse(refreshCroliKey()); }
+                catch(IllegalArgumentException invalid) { return errorResponse(400,"Invalid Croli account"); }
+                catch(Exception failure) { return errorResponse(409,"Croli key refresh failed"); }
+            }
+            // Croli：Clerk OAuth 登录后由客户端换取 csk_ 网关 Key，再交给网关落库。
+            if("/api/auth/croli/oauth-add".equals(uri)) {
+                if(!"POST".equalsIgnoreCase(method)) return errorResponse(405,"POST required");
+                if(!isLocalRequest(session)) return errorResponse(403,"Loopback only");
+                try { return jsonResponse(addCroliOAuthAccount(new JSONObject(rawBody))); }
+                catch(IllegalArgumentException invalid) { return errorResponse(400,"Invalid Croli account"); }
+                catch(Exception failure) { return errorResponse(409,"Croli account could not be saved"); }
             }
 
             // 6. 全平台通用账号入池 API: /api/auth/{provider}/add

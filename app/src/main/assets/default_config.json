@@ -1219,6 +1219,27 @@
           "image": false
         }
       }
+    },
+    {
+      "id": "croli",
+      "name": "Croli (积分网关)",
+      "status": "ported",
+      "baseUrl": "https://ds.croli.net/v1",
+      "loginUrl": "https://www.croli.net/",
+      "protocol": "openai",
+      "note": "Croli 聚合网关：Clerk 登录后换取 csk_ 网关 Key，聊天走标准 OpenAI 兼容端点；每日签到与每日首聊可领积分。grok-4.6 上游当前返回 503，暂不入池。",
+      "models": [
+        "DeepSeek-V4.1-Flash",
+        "claude-opus-5.5",
+        "claude-sonnet-5",
+        "gpt-6.1-sol",
+        "gpt-5.6-sol",
+        "gpt-5.6-luna",
+        "gemini-4-argon"
+      ],
+      "enabled": true,
+      "accounts": [],
+      "keys": []
     }
   ],
   "groups": [
