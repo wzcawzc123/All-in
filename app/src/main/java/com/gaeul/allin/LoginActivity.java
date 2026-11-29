@@ -91,6 +91,9 @@ public class LoginActivity extends Activity {
     private volatile RaccoonAuthorizationFlow raccoonAuthorizationFlow;
     private volatile boolean raccoonExchangeRunning;
     private volatile int raccoonOAuthGeneration;
+    private volatile CroliAuthorizationFlow croliAuthorizationFlow;
+    private volatile boolean croliExchangeRunning;
+    private volatile int croliOAuthGeneration;
     private String currentZCodeSite = "zai";
     private String zcodeFlowId = "";
     private String clineFlowId = "";
@@ -332,6 +335,9 @@ public class LoginActivity extends Activity {
                 if ("raccoon".equals(currentProvider) && raccoonAuthorizationFlow != null
                         && raccoonAuthorizationFlow.ownsCallbackUrl(url))
                     return raccoonAuthorizationFlow.acceptCallbackNavigation(url);
+                if ("croli".equals(currentProvider) && croliAuthorizationFlow != null
+                        && croliAuthorizationFlow.ownsCallbackUrl(url))
+                    return croliAuthorizationFlow.acceptCallbackNavigation(url);
                 if (url == null) return false;
                 if (url.startsWith("zcode://")) {
                     onOAuthCallback(url);
@@ -353,6 +359,9 @@ public class LoginActivity extends Activity {
                 if ("raccoon".equals(currentProvider) && raccoonAuthorizationFlow != null
                         && raccoonAuthorizationFlow.ownsCallbackUrl(url))
                     return raccoonAuthorizationFlow.acceptCallbackNavigation(url);
+                if ("croli".equals(currentProvider) && croliAuthorizationFlow != null
+                        && croliAuthorizationFlow.ownsCallbackUrl(url))
+                    return croliAuthorizationFlow.acceptCallbackNavigation(url);
                 return shouldOverrideUrlLoading(view, url);
             }
         });
@@ -392,6 +401,7 @@ public class LoginActivity extends Activity {
         if ("wenxin_web".equals(id)) return "百度文心";
         if ("meoo".equals(id)) return "秒悟 Meoo";
         if ("raccoon".equals(id)) return "商汤小浣熊";
+        if ("croli".equals(id)) return "Croli";
         if ("runable".equals(id)) return "Runable";
         if ("dangbei".equals(id)) return "当贝 AI";
         if ("loomy".equals(id)) return "Loomy";
@@ -449,6 +459,9 @@ public class LoginActivity extends Activity {
             webView.loadUrl("https://wappass.baidu.com/passport/?login&u=https%3A%2F%2Fwenxin.baidu.com%2F");
         } else if ("meoo".equals(currentProvider)) {
             webView.loadUrl("https://meoo.com");
+        } else if ("croli".equals(currentProvider)) {
+            subtitleView.setText("请用 GitHub 登录 Croli；授权完成后自动换取网关 Key 并入池");
+            startCroliAuthorizationFlow();
         } else if ("raccoon".equals(currentProvider)) {
             webView.loadUrl("https://xiaohuanxiong.com");
         } else if ("runable".equals(currentProvider)) {
@@ -1525,6 +1538,93 @@ public class LoginActivity extends Activity {
             if(fresh)currentState="";
             workBuddyDoneButton.setText(fresh?"重新授权":"重试确认");
             subtitleView.setText(message);
+        });
+    }
+
+    /** Croli 登录：Clerk OAuth（GitHub）→ PKCE → 回调换 JWT → relay 换 csk_ Key → 入池。 */
+    private void startCroliAuthorizationFlow() {
+        if (!"croli".equals(currentProvider) || webView == null || isFinishing()) return;
+        if (croliExchangeRunning) {
+            Toast.makeText(this, "Croli 授权正在处理中", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        CroliAuthorizationFlow previous = croliAuthorizationFlow;
+        if (previous != null) previous.close();
+        final int generation = ++croliOAuthGeneration;
+        try {
+            final CroliAuthorizationFlow[] holder = new CroliAuthorizationFlow[1];
+            holder[0] = CroliAuthorizationFlow.start(callback ->
+                    postLoginUi(() -> finishCroliAuthorization(generation, holder[0], callback)));
+            croliAuthorizationFlow = holder[0];
+            subtitleView.setText("正在打开 Croli 授权页，请用 GitHub 完成登录…");
+            webView.loadUrl(holder[0].authorizeUrl());
+        } catch (Exception failure) {
+            croliAuthorizationFlow = null;
+            subtitleView.setText("无法启动 Croli 授权回调，请稍后重试。");
+            Toast.makeText(this, "无法启动 Croli 授权", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void finishCroliAuthorization(int generation, CroliAuthorizationFlow flow, CroliAuthorizationFlow.Callback callback) {
+        if (generation != croliOAuthGeneration || isFinishing() || callback == null) return;
+        if (croliAuthorizationFlow != null && croliAuthorizationFlow != flow) return;
+        if (callback.timedOut) {
+            subtitleView.setText("Croli 授权等待超时，请重新发起登录。");
+            Toast.makeText(this, "Croli 授权超时", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (callback.denied) {
+            subtitleView.setText("Croli 授权已取消，可重新发起登录。");
+            return;
+        }
+        if (callback.code == null || callback.code.isEmpty()) {
+            subtitleView.setText("Croli 授权回调无效，请重新发起登录。");
+            return;
+        }
+        croliExchangeRunning = true;
+        subtitleView.setText("授权已完成，正在换取 Croli 网关 Key…");
+        final String code = callback.code;
+        final String verifier = flow.codeVerifier();
+        final String redirect = flow.redirectUri();
+        startLoginTask(new Runnable() {
+            @Override public void run() {
+                String message;
+                boolean saved = false;
+                try {
+                    CroliAuth.Credential credential = CroliAuth.authorize(code, verifier, redirect);
+                    JSONObject account = new JSONObject()
+                            .put("provider", "croli")
+                            .put("jwt", credential.jwt)
+                            .put("refresh", credential.refreshToken)
+                            .put("key", credential.key)
+                            .put("uid", credential.uid)
+                            .put("name", credential.name)
+                            .put("expires", credential.expires);
+                    String response = loginPost("/api/auth/croli/oauth-add", account.toString());
+                    if (response == null) throw new java.io.IOException("网关保存无响应");
+                    JSONObject persisted = new JSONObject(response);
+                    if (!persisted.optBoolean("ok") || persisted.optString("id", "").isEmpty())
+                        throw new java.io.IOException("网关未确认账号保存");
+                    saved = true;
+                    String label = credential.name.isEmpty() ? credential.uid : credential.name;
+                    message = "Croli 账号 [" + label + "] 已入池"
+                            + (credential.hasKey() ? "，网关 Key 已就绪。" : "，但未取到网关 Key（免费资源不足）。");
+                } catch (Exception failure) {
+                    message = "Croli 登录未完成：" + (failure.getMessage() == null ? "未知错误" : failure.getMessage());
+                } finally {
+                    croliExchangeRunning = false;
+                }
+                final String text = message;
+                final boolean done = saved;
+                postLoginUi(new Runnable() {
+                    @Override public void run() {
+                        if (generation != croliOAuthGeneration || isFinishing()) return;
+                        subtitleView.setText(text);
+                        Toast.makeText(LoginActivity.this, text, Toast.LENGTH_LONG).show();
+                        if (done) finish();
+                    }
+                });
+            }
         });
     }
 
