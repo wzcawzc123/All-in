@@ -2250,6 +2250,7 @@ public class GatewayServer extends NanoHTTPD {
         synchronized(this){checkinNetwork=NetworkPolicy.parse(networkFromConfig(configJson));}
         try(NetworkPolicy.Scope scope=NetworkPolicy.use(checkinNetwork)) {
             String id=account.optString("id");
+            if("croli".equals(provider)) return CroliCheckin.checkin(account);
             if("workbuddy".equals(provider)) {
                 JSONObject fresh=ensureStoredToken(provider,account,null);
                 return WorkBuddyCheckin.checkin(provider,fresh,this::openVendorConnection);
@@ -2316,6 +2317,7 @@ public class GatewayServer extends NanoHTTPD {
             }
             if("minimax-code".equals(provider)){MiniMaxLifecycle.Lease lease=miniLease(account,false,null);return MiniMaxAuth.checkin(lease.credentials.access,account.optString("uid"),false);}
             if("loomy".equals(provider)){LoomyAuth.Wallets w=loomyApi().usage(account.optString("token"));return loomyAvailability(w.dailyRemaining!=null?w.dailyRemaining:w.daily);}
+            if("croli".equals(provider))return CroliCheckin.status(account);
             if("doubao".equals(provider)||"doubao-web".equals(provider))return doubaoPageCheckin(account,false);
             return new JSONObject().put("outcome","unknown").put("message","赠送领取请使用单独的手动入口");
         }
@@ -3318,6 +3320,8 @@ public class GatewayServer extends NanoHTTPD {
         if (fixture != null) return fixture.allowance(provider, account);
         String token = account.optString("token", "");
         switch (provider) {
+        case "croli":
+            return CroliCheckin.quota(account);
         case "doubao":
         case "doubao-web":
             // 豆包网页额度：POST /alice/commerce/sale/subscription/quota/summary/

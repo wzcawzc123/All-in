@@ -149,6 +149,25 @@ public final class CroliAuth {
         }
     }
 
+    // ---- 运营接口（签到 / 额度） ----
+
+    /** 运营主页：programs[].tasks[]，每日签到在 key=daily-checkin 的任务里。 */
+    public static JSONObject opsHome(String jwt) throws IOException {
+        return getJson(CREDITS_BASE + "/v1/ops/home", jwt);
+    }
+
+    /** 领取每日签到；返回 {alreadyCheckedIn, creditsAwarded, streak:{current,longest,nextBonusAt,nextBonusCredits}, nextResetAt}。 */
+    public static JSONObject opsCheckin(String jwt, long taskId) throws IOException {
+        JSONObject body = new JSONObject().put("taskId", taskId);
+        return request(CREDITS_BASE + "/v1/ops/checkin", "POST",
+                body.toString().getBytes(StandardCharsets.UTF_8), "application/json", jwt);
+    }
+
+    /** 额度：{balance, trial:{active,dailyLimitCredits,usedCredits,remainingCredits,...}}。 */
+    public static JSONObject balance(String jwt) throws IOException {
+        return getJson(CREDITS_BASE + "/v1/account/balance", jwt);
+    }
+
     // ---- HTTP ----
 
     private static JSONObject postForm(String url, Map<String, String> form) throws IOException {
