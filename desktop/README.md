@@ -45,7 +45,7 @@ desktop/
     └── resources/                   # 桌面图标（icon-256/64/32.png, allin.ico, icon.png）
 ```
 
-## 构建
+## 构建与发行
 
 ```sh
 # 只编译
@@ -54,10 +54,29 @@ desktop/
 # 无头启动（CI/服务器场景，只跑网关）
 java -cp "desktop/build/install/desktop/lib/*" com.gaeul.allin.DesktopMain --headless
 
-# 打 Windows 发行包（含 JRE，免安装）
-sh desktop/packaging/build-windows.sh --with-jre
-# → desktop/build/dist/AllIn-Desktop-<version>/  (约 334MB)
+# 打 Windows 发行包 + 安装器（含 JRE，免安装环境）
+sh desktop/packaging/build-windows.sh --with-jre --installer
+# → desktop/build/dist/AllIn-Desktop-<version>-Setup.exe   安装器（约 216MB）
+# → desktop/build/dist/AllIn-Desktop-<version>/           便携目录（约 334MB）
 ```
+
+安装器（NSIS，Linux 上用 makensis 交叉编译）：
+- 装到 `%LOCALAPPDATA%\All In Desktop`，**不需要管理员**
+- 桌面与开始菜单快捷方式直接指向 `javaw.exe`，启动不弹控制台；图标用桌面版 `allin.ico`
+- 可选"开机自启"（写 HKCU Run）；卸载时清掉自启项与安装目录，
+  **保留** `%APPDATA%\All In` 数据（账号与用量账本，由用户自行决定删不删）
+
+## 开机自启
+
+```sh
+javaw -cp "app\*" com.gaeul.allin.DesktopMain --autostart on     # 开
+javaw -cp "app\*" com.gaeul.allin.DesktopMain --autostart off    # 关
+javaw -cp "app\*" com.gaeul.allin.DesktopMain --autostart status # 查
+```
+
+实现是 `reg.exe` 写 `HKCU\...\Run`（注册表路径见 DesktopAutostart），
+写入后回读确认，失败如实报 false 不假装成功。托盘菜单里也有开关。
+仅 Windows；Linux/macOS 返回"当前平台不支持"。
 
 发行包里的 Windows Chromium 原生库（`jcef-natives-windows-amd64`，164MB）会预置进 `app/`，
 JCEF 启动时直接从 classpath 解包——**首次运行不联网下载**。已验证：classpath 有这个 jar 时，

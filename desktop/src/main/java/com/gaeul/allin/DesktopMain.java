@@ -18,16 +18,25 @@ public final class DesktopMain {
     private static final String TAG = "AllInDesktop";
     private static final String APP_NAME = "All In";
 
+    /** 当前进程使用的数据目录，供自启动命令行复用。 */
+    private static volatile File activeDataDir;
+
     private DesktopMain() {}
 
     public static void main(String[] args) throws Exception {
         Cli cli = Cli.parse(args);
         File dataDir = resolveDataDir(cli.dataDir);
+        activeDataDir = dataDir;
         if (!dataDir.isDirectory() && !dataDir.mkdirs() && !dataDir.isDirectory()) {
             fail("无法创建数据目录：" + dataDir);
             return;
         }
         Log.setSink(LogFile.install(dataDir));
+
+        if (cli.autostart != null) {
+            System.out.println("autostart " + cli.autostart + " -> " + DesktopAutostart.apply(cli.autostart));
+            return;
+        }
 
         // 单实例：同一个数据目录只允许一个网关进程持锁。
         FileLock instanceLock = acquireInstanceLock(dataDir);
@@ -88,6 +97,11 @@ public final class DesktopMain {
         System.out.println("  panel  : " + url);
     }
 
+    static File dataDirectory() {
+        File dir = activeDataDir;
+        return dir != null ? dir : resolveDataDir(null);
+    }
+
     private static File resolveDataDir(String override) {
         if (override != null && !override.trim().isEmpty()) return new File(override.trim()).getAbsoluteFile();
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
@@ -135,6 +149,7 @@ public final class DesktopMain {
     private static final class Cli {
         boolean headless;
         boolean smoke;
+        String autostart;
         String dataDir;
         int port;
 
@@ -144,6 +159,8 @@ public final class DesktopMain {
                 String a = args[i];
                 if ("--headless".equals(a) || "-h".equals(a)) cli.headless = true;
                 else if ("--smoke".equals(a)) cli.smoke = true;
+                else if ("--autostart".equals(a) && i + 1 < args.length) cli.autostart = args[++i];
+                else if (a.startsWith("--autostart=")) cli.autostart = a.substring("--autostart=".length());
                 else if ("--data-dir".equals(a) && i + 1 < args.length) cli.dataDir = args[++i];
                 else if (a.startsWith("--data-dir=")) cli.dataDir = a.substring("--data-dir=".length());
                 else if ("--port".equals(a) && i + 1 < args.length) cli.port = parseInt(args[++i]);

@@ -14,6 +14,15 @@
 # 用法：sh desktop/packaging/build-windows.sh [--with-jre]
 set -eu
 
+WITH_JRE=0
+WITH_INSTALLER=0
+for arg in "$@"; do
+  case "$arg" in
+    --with-jre) WITH_JRE=1 ;;
+    --installer) WITH_INSTALLER=1 ;;
+  esac
+done
+
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DIST="$ROOT/desktop/build/dist"
 VERSION=$(grep -oE "versionName '[^']+'" "$ROOT/app/build.gradle" | head -1 | cut -d"'" -f2)
@@ -50,8 +59,11 @@ cat > "$OUT/README.txt" <<'TXT'
 All In Desktop
 ==============
 
-双击 AllIn.bat 启动。首次启动会在 %APPDATA%\All In 下建立数据目录，
-面板窗口自动打开；关闭窗口后网关继续在托盘运行，双击托盘图标恢复。
+启动方式：安装版用桌面快捷方式 "All In"；便携版双击 AllIn.bat。
+首次启动会在 %APPDATA%\All In 下建立数据目录，面板窗口自动打开；
+关闭窗口后网关继续在托盘运行，双击托盘图标恢复。
+
+开机自启：托盘菜单里可开关，或命令行 --autostart on|off|status。
 
 - 换数据目录：编辑 AllIn.bat 里的 --data-dir
 - 只给本机用：面板 → 设置，或在 config.json 里设 server.loopbackOnly=true
@@ -59,7 +71,7 @@ All In Desktop
 - 卸载：删除本文件夹与 %APPDATA%\All In 即可，不写注册表
 TXT
 
-if [ "${1:-}" = "--with-jre" ]; then
+if [ "$WITH_JRE" = "1" ]; then
   echo "==> bundling JRE (Temurin 21, ~47MB)"
   JRE_ZIP="$DIST/temurin-jre21-win-x64.zip"
   if [ ! -f "$JRE_ZIP" ]; then
@@ -78,3 +90,19 @@ fi
 echo "==> done:"
 du -sh "$OUT"
 ls "$OUT"
+
+# 可选：同时产出 Windows 安装器（需要 makensis，Linux 可交叉编译）
+if [ "$WITH_INSTALLER" = "1" ]; then
+  if ! command -v makensis >/dev/null 2>&1; then
+    echo "!! 未找到 makensis，跳过安装器（apt-get install nsis）"
+  else
+    echo "==> building installer"
+    makensis -V2 \
+      -DVERSION="$VERSION" \
+      -DSRCDIR="$OUT" \
+      -DICONFILE="$OUT/allin.ico" \
+      -DINSTALLER_OUT="$DIST/AllIn-Desktop-${VERSION}-Setup.exe" \
+      "$ROOT/desktop/packaging/installer.nsi"
+    ls -lh "$DIST/AllIn-Desktop-${VERSION}-Setup.exe"
+  fi
+fi

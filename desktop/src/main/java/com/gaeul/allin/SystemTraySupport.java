@@ -45,13 +45,24 @@ final class SystemTraySupport {
             });
             menu.add(open);
 
+            if (DesktopAutostart.supported()) {
+                final MenuItem autostart = new MenuItem(autostartLabel());
+                autostart.addActionListener(e -> {
+                    boolean target = !DesktopAutostart.enabled();
+                    if (DesktopAutostart.set(target)) {
+                        autostart.setLabel(autostartLabel());
+                    }
+                });
+                menu.add(autostart);
+                menu.addSeparator();
+            }
+
             MenuItem quit = new MenuItem("退出（停止网关）");
             quit.addActionListener(e -> {
                 remove();
                 if (exit != null) exit.run();
                 System.exit(0);
             });
-            menu.addSeparator();
             menu.add(quit);
 
             tray.setPopupMenu(menu);
@@ -62,6 +73,10 @@ final class SystemTraySupport {
             icon = tray;
         } catch (Throwable ignored) {
         }
+    }
+
+    private static String autostartLabel() {
+        return DesktopAutostart.enabled() ? "开机自启：开" : "开机自启：关";
     }
 
     static synchronized void remove() {
