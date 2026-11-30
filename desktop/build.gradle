@@ -1,0 +1,91 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+// 桌面端（Windows）构建：复用 app/src/main/java 的网关核心，排除 Android 壳，
+// 补上 android.* 最小实现与桌面专属替换件。Android 模块完全不受影响。
+
+def appJavaDir = "$rootDir/app/src/main/java"
+def appAssetsDir = "$rootDir/app/src/main/assets"
+
+// Android 壳：Activity / Service / Receiver / 磁贴 / WebView 页 / SAF 文档。
+// 桌面端由 desktop/src/main/java 下的同名替换件（或直接不存在）顶替。
+def androidOnly = [
+        'com/gaeul/allin/AccountTransferController.java',
+        'com/gaeul/allin/AccountExportDocument.java',
+        'com/gaeul/allin/AppUpdateJobService.java',
+        'com/gaeul/allin/AppUpdateManager.java',
+        'com/gaeul/allin/BackgroundKeepAlive.java',
+        'com/gaeul/allin/BackupActivityController.java',
+        'com/gaeul/allin/BootReceiver.java',
+        'com/gaeul/allin/GatewayService.java',
+        'com/gaeul/allin/GatewayTileService.java',
+        'com/gaeul/allin/KeepAliveReceiver.java',
+        'com/gaeul/allin/KeepAliveScheduler.java',
+        'com/gaeul/allin/LoginActivity.java',
+        'com/gaeul/allin/MainActivity.java',
+        'com/gaeul/allin/PermissionCenter.java',
+        'com/gaeul/allin/TileLaunchActivity.java',
+        'com/gaeul/allin/DoubaoCheckinPage.java',
+]
+
+tasks.register('syncCoreSources', Sync) {
+    from(appJavaDir) {
+        androidOnly.each { exclude it }
+    }
+    into layout.buildDirectory.dir('core-src')
+}
+
+sourceSets {
+    main {
+        java {
+            srcDirs = ['src/main/java', layout.buildDirectory.dir('core-src')]
+        }
+        resources {
+            srcDirs = ['src/main/resources', appAssetsDir]
+        }
+    }
+}
+
+tasks.named('compileJava') {
+    dependsOn 'syncCoreSources'
+    options.release = 17
+    options.encoding = 'UTF-8'
+}
+
+// 同名资源（icon.png）以 desktop/src/main/resources 为准：面板 favicon 用桌面图标。
+tasks.named('processResources') {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+// 仓库由根 settings.gradle 的 dependencyResolutionManagement 统一提供（mavenCentral）。
+
+dependencies {
+    implementation 'org.nanohttpd:nanohttpd:2.3.1'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.github.luben:zstd-jni:1.5.7-28'
+    // Windows 上配置文件的 MOVEFILE_WRITE_THROUGH 原子替换（Android 端只在离线测试里用到）
+    implementation 'net.java.dev.jna:jna:5.17.0'
+    // 内嵌 Chromium：面板是 1.1MB 的现代 JS 单页，只有真 Chromium 能跑。
+    implementation 'me.friwi:jcefmaven:152.0.6'
+}
+
+application {
+    mainClass = 'com.gaeul.allin.DesktopMain'
+}
+
+// Windows 原生库（Chromium ~171MB）只在打 Windows 包时拉取，日常编译不触发。
+// 版本串必须与上面的 jcefmaven 版本对应，否则运行时 tag 不匹配会重新联网下载。
+configurations {
+    windowsNatives
+}
+
+dependencies {
+    windowsNatives 'me.friwi:jcef-natives-windows-amd64:jcef-17e805a+cef-152.0.6+g708dc14+chromium-152.0.7977.83'
+}
+
+tasks.register('stageWindowsNatives', Copy) {
+    from configurations.windowsNatives
+    into layout.buildDirectory.dir('windows-natives')
+}
