@@ -79,10 +79,16 @@ public final class AdvisoryBoundaryOfflineTest {
     static JSONObject nativeRequest(String raw)throws Exception {
         // Binding first proves this fixture owns the destination; never fall back to a running service.
         try(ServerSocket listener=new ServerSocket()) {
-            listener.setReuseAddress(true);listener.bind(new InetSocketAddress("127.0.0.1",3425));listener.setSoTimeout(5000);AtomicReference<Throwable> failure=new AtomicReference<>();
-            Thread server=new Thread(()->{try(Socket s=listener.accept()){s.setSoTimeout(5000);InputStream in=s.getInputStream();int a=-1,b=-1,c=-1,v;while((v=in.read())!=-1){if(a==13&&b==10&&c==13&&v==10)break;a=b;b=c;c=v;}s.getOutputStream().write(raw.getBytes(StandardCharsets.ISO_8859_1));s.getOutputStream().flush();}catch(Throwable e){failure.set(e);}},"synthetic-http-peer");server.start();
+            listener.bind(new InetSocketAddress(LocalBridge.HOST, 0));
+            listener.setSoTimeout(5000);
+            BridgeSocketIdentity identity = new BridgeSocketIdentity();
+            LocalBridge.useEndpointForTests(new LocalBridge.Endpoint(listener.getLocalPort(), identity));
+            AtomicReference<Throwable> failure=new AtomicReference<>();
+            Thread server=new Thread(()->{try(Socket s=listener.accept()){identity.accepted(s);s.setSoTimeout(5000);InputStream in=s.getInputStream();int a=-1,b=-1,c=-1,v;while((v=in.read())!=-1){if(a==13&&b==10&&c==13&&v==10)break;a=b;b=c;c=v;}s.getOutputStream().write(raw.getBytes(StandardCharsets.ISO_8859_1));s.getOutputStream().flush();}catch(Throwable e){failure.set(e);}},"synthetic-http-peer");server.start();
             Object bridge=nativeBridge();Method request=bridge.getClass().getDeclaredMethod("doRequest",String.class,String.class,String.class);request.setAccessible(true);
             JSONObject reply=new JSONObject((String)invoke(request,bridge,"GET","/api/health",""));ConfigConsistencyOfflineTest.join(server);if(failure.get()!=null)throw new AssertionError(failure.get());return reply;
+        } finally {
+            LocalBridge.useEndpointForTests(null);
         }
     }
     static void nativeFraming(String kind)throws Exception {

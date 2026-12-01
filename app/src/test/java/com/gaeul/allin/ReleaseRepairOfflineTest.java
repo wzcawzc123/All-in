@@ -50,9 +50,13 @@ public final class ReleaseRepairOfflineTest {
     private static void localResponse(int status,String body,boolean expected) throws Exception {
         AtomicReference<Throwable> failure=new AtomicReference<>();
         try(ServerSocket server=new ServerSocket()) {
-            server.setReuseAddress(true);server.bind(new InetSocketAddress("127.0.0.1",LocalBridge.PORT));server.setSoTimeout(5000);
+            server.bind(new InetSocketAddress(LocalBridge.HOST, 0));
+            server.setSoTimeout(5000);
+            BridgeSocketIdentity identity = new BridgeSocketIdentity();
+            LocalBridge.useEndpointForTests(new LocalBridge.Endpoint(server.getLocalPort(), identity));
             Thread peer=new Thread(()->{
                 try(Socket socket=server.accept()) {
+                    identity.accepted(socket);
                     socket.setSoTimeout(5000);InputStream in=socket.getInputStream();ByteArrayOutputStream headers=new ByteArrayOutputStream();
                     int state=0,c;while((c=in.read())>=0){headers.write(c);state=(state==0 && c==13)?1:(state==1 && c==10)?2:(state==2 && c==13)?3:(state==3 && c==10)?4:0;if(state==4)break;if(headers.size()>16384)throw new IOException();}
                     int size=0;for(String line:headers.toString("US-ASCII").split("\r\n"))if(line.toLowerCase(Locale.ROOT).startsWith("content-length:"))size=Integer.parseInt(line.substring(15).trim());
@@ -65,6 +69,8 @@ public final class ReleaseRepairOfflineTest {
             peer.join(6000);check(!peer.isAlive(),"local HTTP fixture exits");if(failure.get()!=null)throw new AssertionError(failure.get());
             check(result.status==status,"LocalBridge preserves actual HTTP status");
             check(result.accountSaved()==expected,"Only confirmed HTTP + boolean ok + string id is successful");
+        } finally {
+            LocalBridge.useEndpointForTests(null);
         }
     }
     public static void main(String[] args) throws Exception {

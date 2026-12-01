@@ -27,10 +27,15 @@ public final class WorkBuddyChatResponsePolicy {
 
     /** Decode UTF-8 incrementally, restore whole SSE events, then let existing bridges consume them. */
     public static java.io.InputStream restoreStream(WorkBuddyChatPolicy.Prepared prepared, java.io.InputStream source) {
-        if (prepared == null || prepared.upstreamToClientNames().isEmpty()) return source;
+        return restoreStream(prepared,source,null);
+    }
+
+    static java.io.InputStream restoreStream(WorkBuddyChatPolicy.Prepared prepared, java.io.InputStream source,
+            java.util.function.Consumer<String> observer) {
+        if (prepared == null || (prepared.upstreamToClientNames().isEmpty() && observer==null)) return source;
         return new java.io.InputStream() {
             final java.io.Reader reader = new java.io.InputStreamReader(source, java.nio.charset.StandardCharsets.UTF_8);
-            final WorkBuddyChatPolicy.SseRestorer restorer = prepared.newSseRestorer();
+            final WorkBuddyChatPolicy.SseRestorer restorer = prepared.newSseRestorer(observer);
             final char[] chars = new char[2048];
             byte[] ready = new byte[0];
             int position;

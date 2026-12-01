@@ -132,6 +132,21 @@ public class LoginActivity extends Activity {
         }
     };
 
+    private boolean doubaoActive = true, doubaoSaving, doubaoComplete;
+    private int doubaoAttempts, doubaoFailures;
+    private String doubaoLastFingerprint = "";
+    private long doubaoRetryAfter;
+    private static final int DOUBAO_MAX_ATTEMPTS = 360;
+    private final Runnable doubaoPoll = new Runnable() {
+        @Override public void run() {
+            if (!doubaoActive || doubaoComplete || doubaoAttempts >= DOUBAO_MAX_ATTEMPTS) return;
+            doubaoAttempts++;
+            extractDoubaoWork(false);
+            if (doubaoActive && !doubaoComplete && doubaoAttempts < DOUBAO_MAX_ATTEMPTS)
+                mainHandler.postDelayed(this, 2500);
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -277,8 +292,13 @@ public class LoginActivity extends Activity {
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
         
-        // 伪装现代移动端真实 User-Agent
-        settings.setUserAgentString("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36");
+        // 豆包工作需桌面版 UA 才能在 WebView 直接进入电脑版办公网页而不跳 App 下载页
+        if ("doubao-work".equals(currentProvider)) {
+            settings.setUserAgentString(DoubaoWorkAuth.UA);
+        } else {
+            // 伪装现代移动端真实 User-Agent
+            settings.setUserAgentString("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36");
+        }
         
         if (android.os.Build.VERSION.SDK_INT >= 21) {
             try {
@@ -304,6 +324,11 @@ public class LoginActivity extends Activity {
                         && isDeepSeekOrigin(view.getUrl()) && deepSeekActive && !deepSeekComplete) {
                     mainHandler.removeCallbacks(deepSeekPoll);
                     if (deepSeekAttempts < DEEPSEEK_MAX_ATTEMPTS) postLoginUi(deepSeekPoll);
+                }
+                if ("doubao-work".equals(currentProvider) && doubaoActive && !doubaoComplete
+                        && url != null && url.contains("doubao.com")) {
+                    mainHandler.removeCallbacks(doubaoPoll);
+                    if (doubaoAttempts < DOUBAO_MAX_ATTEMPTS) postLoginUi(doubaoPoll);
                 }
                 // 页面加载完成时不主动关闭页面，确保用户可以自如在网页内输入与登录
                 if ("codex".equals(currentProvider)) {
@@ -339,6 +364,10 @@ public class LoginActivity extends Activity {
                         && croliAuthorizationFlow.ownsCallbackUrl(url))
                     return croliAuthorizationFlow.acceptCallbackNavigation(url);
                 if (url == null) return false;
+                if ("doubao-work".equals(currentProvider) && !(url.startsWith("https://") || url.startsWith("http://"))) {
+                    // 拦截豆包/字节 App 唤起 Scheme（如 snssdk://、doubao://、intent://），保持在网页内完成登录
+                    return true;
+                }
                 if (url.startsWith("zcode://")) {
                     onOAuthCallback(url);
                     return true;
@@ -394,6 +423,7 @@ public class LoginActivity extends Activity {
         if ("workbuddy-ai".equals(id)) return "WorkBuddy AI (国际版)";
         if ("trae-cn".equals(id)) return "Trae CN";
         if ("doubao-web".equals(id)) return "豆包网页版";
+        if ("doubao-work".equals(id)) return "豆包工作";
         if ("deepseek_web".equals(id)) return "DeepSeek";
         if ("doubao".equals(id)) return "豆包工作模式";
         if ("zhipu_web".equals(id)) return "智谱清言";
@@ -449,6 +479,9 @@ public class LoginActivity extends Activity {
             webView.loadUrl("https://www.workbuddy.ai/profile/keys");
         } else if ("trae-cn".equals(currentProvider)) {
             initTraeAuth();
+        } else if ("doubao-work".equals(currentProvider)) {
+            subtitleView.setText("请在下方豆包官网登录（手机号/抖音/飞书均可），登录成功后自动验证并入池，也可点右上角【完成入池】");
+            webView.loadUrl(DoubaoWorkAuth.LOGIN_URL);
         } else if ("zhipu_web".equals(currentProvider)) {
             subtitleView.setText("智谱清言登录暂不支持");
             Toast.makeText(this, "智谱清言登录暂不支持", Toast.LENGTH_LONG).show();
@@ -1712,6 +1745,7 @@ public class LoginActivity extends Activity {
 
     private void extractTokenFromPage(final boolean isManualClick) {
         if ("deepseek_web".equals(currentProvider)) { extractDeepSeek(isManualClick); return; }
+        if ("doubao-work".equals(currentProvider)) { extractDoubaoWork(isManualClick); return; }
         if (isDoubaoProvider()) { extractDoubao(isManualClick); return; }
         if ("zhipu_web".equals(currentProvider)) return;
         // 1. 原生 CookieManager 扫描（直接从底层的 Cookie 数据库提取，包含 HttpOnly 与跨子域名 Cookie）
@@ -2026,6 +2060,112 @@ public class LoginActivity extends Activity {
         }});
     }
 
+    private void extractDoubaoWork(final boolean manual) {
+        if (!doubaoActive || doubaoComplete || isFinishing()) return;
+        if (doubaoSaving) {
+            if (manual) Toast.makeText(this, "正在校验豆包工作登录态，请稍候", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String mergedCookie = "";
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            if (cm != null) {
+                try { CookieManager.class.getMethod("flush").invoke(cm); } catch (Exception ignored) {}
+                java.util.Map<String, String> merged = new java.util.LinkedHashMap<>();
+                String[] urls = new String[]{
+                    "https://doubao.com",
+                    "https://www.doubao.com",
+                    "https://www.doubao.com/chat/",
+                    (webView != null && webView.getUrl() != null && webView.getUrl().contains("doubao.com")) ? webView.getUrl() : ""
+                };
+                for (String u : urls) {
+                    if (u == null || u.isEmpty()) continue;
+                    String raw = cm.getCookie(u);
+                    if (raw == null || raw.trim().isEmpty()) continue;
+                    merged.putAll(DoubaoWorkAuth.parseCookieHeader(raw));
+                }
+                StringBuilder sb = new StringBuilder();
+                for (java.util.Map.Entry<String, String> e : merged.entrySet()) {
+                    if (sb.length() > 0) sb.append("; ");
+                    sb.append(e.getKey()).append('=').append(e.getValue());
+                }
+                mergedCookie = sb.toString();
+            }
+        } catch (Exception ignored) {}
+
+        if (!DoubaoWorkAuth.hasSessionCookie(mergedCookie)) {
+            if (manual) {
+                new AlertDialog.Builder(LoginActivity.this)
+                        .setTitle("尚未检测到豆包登录态")
+                        .setMessage("请先在下方网页完成豆包登录（如弹出滑块/验证码请先完成），进入聊天页后再点击右上角【完成入池】；也可以在供应商卡片中点击【粘贴 Cookie】导入电脑端 Cookie。")
+                        .setPositiveButton("我知道了", null)
+                        .show();
+            }
+            return;
+        }
+
+        try {
+            byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest(mergedCookie.getBytes("UTF-8"));
+            StringBuilder fp = new StringBuilder();
+            for (byte b : hash) fp.append(String.format(java.util.Locale.US, "%02x", b & 255));
+            String fingerprint = fp.toString();
+            if (!manual && fingerprint.equals(doubaoLastFingerprint)
+                    && android.os.SystemClock.elapsedRealtime() < doubaoRetryAfter) return;
+            saveDoubaoWork(mergedCookie, fingerprint, manual);
+        } catch (Exception ignored) {
+            if (manual) showError("读取豆包 Cookie 失败，请重试。");
+        }
+    }
+
+    private void saveDoubaoWork(final String cookieHeader, final String fingerprint, final boolean manual) {
+        if (!doubaoActive || doubaoSaving || doubaoComplete || isFinishing()) return;
+        doubaoSaving = true;
+        if (manual) subtitleView.setText("正在向豆包官网校验账号并同步办公模式模型...");
+        startLoginTask(new Runnable() { @Override public void run() {
+            boolean success = false;
+            String accountName = "豆包工作账号";
+            int modelsCount = 0;
+            String errorText = "";
+            try {
+                JSONObject body = new JSONObject();
+                body.put("provider", "doubao-work");
+                body.put("cookie", cookieHeader);
+                String response = loginPost("/api/auth/doubao-work/add", body.toString());
+                JSONObject result = response == null ? null : new JSONObject(response);
+                if (result != null && result.optBoolean("ok", false)) {
+                    success = true;
+                    accountName = result.optString("name", accountName);
+                    modelsCount = result.optInt("modelsCount", 0);
+                } else if (result != null) {
+                    JSONObject err = result.optJSONObject("error");
+                    errorText = err != null ? err.optString("message", "") : result.optString("error", "");
+                }
+            } catch (Exception e) {
+                errorText = e.getMessage() == null ? "" : e.getMessage();
+            }
+            final boolean ok = success;
+            final String finalName = accountName;
+            final int finalModels = modelsCount;
+            final String finalErr = errorText;
+            postLoginUi(new Runnable() { @Override public void run() {
+                doubaoSaving = false;
+                if (!doubaoActive || isFinishing()) return;
+                if (ok) {
+                    doubaoComplete = true;
+                    mainHandler.removeCallbacks(doubaoPoll);
+                    String msg = "豆包工作登录成功：" + finalName + (finalModels > 0 ? "（已同步 " + finalModels + " 个模型）" : "");
+                    Toast.makeText(LoginActivity.this, msg, Toast.LENGTH_LONG).show();
+                    finish();
+                } else {
+                    if (fingerprint.equals(doubaoLastFingerprint)) doubaoFailures = Math.min(doubaoFailures + 1, 4);
+                    else { doubaoLastFingerprint = fingerprint; doubaoFailures = 1; }
+                    doubaoRetryAfter = android.os.SystemClock.elapsedRealtime() + (15000L << (doubaoFailures - 1));
+                    if (manual) showError(finalErr.isEmpty() ? "豆包工作登录态校验失败，请确认已完成网页登录与验证后重试。" : finalErr);
+                }
+            }});
+        }});
+    }
+
     // ===== 网关口令 =====
     // 网关的 /api/* 现在要鉴权，原生侧（登录页）自己发起的 /api/auth/* 调用也必须带上，
     // 否则登录流程会被自己刚加的口令拦成 401 —— 表现为"点登录没反应"。
@@ -2151,6 +2291,7 @@ public class LoginActivity extends Activity {
         traeGeneration++;
         isPolling = false;
         deepSeekActive = false;
+        doubaoActive = false;
         java.util.List<Thread> workers;
         java.util.List<LocalBridge.Call> calls;
         synchronized (loginWork) {

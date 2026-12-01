@@ -112,7 +112,7 @@ public final class TraeProtocol {
         if(metadata!=null&&metadata!=JSONObject.NULL&&!(metadata instanceof JSONObject))throw bad("invalid metadata");
         if(streamOptions!=null&&streamOptions!=JSONObject.NULL){
             if(!(streamOptions instanceof JSONObject))throw bad("invalid stream_options");
-            JSONObject options=(JSONObject)streamOptions; fields(options,"include_usage");
+            JSONObject options=(JSONObject)streamOptions;
             if(options.has("include_usage")&&!options.isNull("include_usage")&&!(options.opt("include_usage") instanceof Boolean))throw bad("invalid stream_options");
         }
         if(openai.has("n") && (!(openai.opt("n") instanceof Number) || ((Number)openai.opt("n")).doubleValue()!=1))throw bad("only n=1 supported");
@@ -137,9 +137,11 @@ public final class TraeProtocol {
         Map<String,String> callNames=new HashMap<>();
         for(int i=0;i<msgs.length();i++){
             JSONObject m=msgs.getJSONObject(i);
-            try{ImageContent.keys(m,"role","content","tool_calls","tool_call_id","reasoning_content","name","metadata");}catch(IllegalArgumentException ex){throw bad("unsupported message field");}
+            try{ImageContent.keys(m,"role","content","tool_calls","tool_call_id","reasoning_content","name","metadata","refusal","annotations");}catch(IllegalArgumentException ex){throw bad("unsupported message field");}
             String role=required(m,"role");
             if(m.has("reasoning_content")&&(!role.equals("assistant")||(m.opt("reasoning_content")!=JSONObject.NULL&&!(m.opt("reasoning_content") instanceof String))))throw bad("invalid reasoning content");
+            if(m.has("refusal")&&(!role.equals("assistant")||(m.opt("refusal")!=JSONObject.NULL&&(!(m.opt("refusal") instanceof String)||!((String)m.opt("refusal")).isEmpty()))))throw bad("unsupported message field");
+            if(m.has("annotations")&&(!role.equals("assistant")||(m.opt("annotations")!=JSONObject.NULL&&(!(m.opt("annotations") instanceof JSONArray)||((JSONArray)m.opt("annotations")).length()>0))))throw bad("unsupported message field");
             if(role.equals("developer"))role="system";
             if(!Arrays.asList("system","user","assistant","tool").contains(role))throw bad("unsupported role");
             if(!role.equals("tool")){
@@ -148,7 +150,7 @@ public final class TraeProtocol {
             }
             JSONArray content=parts(m.opt("content"),sees,role.equals("tool")&&nativeTools?pending:null);
             JSONObject n=new JSONObject().put("role",role).put("content",content);
-            if(m.has("name")&&(!(m.opt("name") instanceof String)||!role.equals("tool")))throw bad("invalid tool message name");
+            if(m.has("name")&&m.opt("name")!=JSONObject.NULL&&!(m.opt("name") instanceof String))throw bad("invalid tool message name");
             if(role.equals("tool")){
                 String id=required(m,"tool_call_id");
                 if(!outstanding.remove(id)||!results.add(id))throw bad("unmatched, out-of-run or duplicate tool result");
@@ -174,10 +176,14 @@ public final class TraeProtocol {
                 for(int k=0;k<tc.length();k++){
                     JSONObject c=tc.getJSONObject(k),f=c.optJSONObject("function");
                     if(f==null)throw bad("missing call function");
-                    fields(c,"id","type","function");
+                    fields(c,"id","type","function","index");
+                    if(c.has("index")&&c.opt("index")!=JSONObject.NULL){Object ix=c.opt("index");if(!(ix instanceof Number)||!Double.isFinite(((Number)ix).doubleValue())||((Number)ix).doubleValue()!=Math.rint(((Number)ix).doubleValue())||((Number)ix).doubleValue()<0)throw bad("invalid tool index");}
                     functionType(c,true);
                     fields(f,"name","arguments");
-                    String id=required(c,"id"),name=required(f,"name"),args=required(f,"arguments");
+                    String id=required(c,"id"),name=required(f,"name");
+                    Object rawArgs=f.opt("arguments");
+                    if(!(rawArgs instanceof String))throw bad("missing arguments");
+                    String args=((String)rawArgs).trim().isEmpty()?"{}":(String)rawArgs;
                     strictObject(args);
                     if(!calls.add(id))throw bad("duplicate tool call id across history");
                     outstanding.add(id);
@@ -450,11 +456,14 @@ public final class TraeProtocol {
                         if(quotedSoFar.quoted()){emit(out,openerOf(s));continue;}
                         throw bad("unsupported textual tool marker");
                     }
+                    if(quotedSoFar.quoted()){emit(out,open);continue;}
                     // Qwen's tags inside <tool_call>: the opener is dropped and what follows read as it is.
                     if(s.substring(open.length()).trim().startsWith("<")){text.delete(0,open.length());afterCall=true;skipLeftover();continue;}
                     int q=s.indexOf("</tool_call>",open.length());
                     if(q<0){if(last)throw bad("truncated textual tool call");return;}
-                    parseTextCall(s.substring(open.length(),q).trim());
+                    String callBody=s.substring(open.length(),q).trim();
+                    if(!callBody.startsWith("{")&&!callBody.contains("<arg_key>")){emit(out,open);continue;}
+                    parseTextCall(callBody);
                     text.delete(0,q+"</tool_call>".length());
                     continue;
                 }
@@ -480,7 +489,7 @@ public final class TraeProtocol {
             private void settle(){if(run>0){fences+=run/3;ticks+=run%3;run=0;}}
             boolean quoted(){return ((fences+run/3)&1)==1||((ticks+run%3)&1)==1;}
         }
-        private static final java.util.Set<String> XML_MARKERS=new HashSet<>(Arrays.asList("<function_calls","<antml:function_calls","<invoke","<antml:invoke","<function="));
+        private static final java.util.Set<String> XML_MARKERS=new HashSet<>(Arrays.asList("<function_calls","<antml:function_calls","<invoke","<antml:invoke","<function=","<｜DSML｜","<|DSML|"));
         private static boolean xmlMarker(String marker){return marker!=null&&XML_MARKERS.contains(marker);}
         /* The tag an XML marker starts: through its '>', or up to the next '<'. */
         private static String openerOf(String s){int gt=s.indexOf('>'),lt=s.indexOf('<',1);return gt>=0&&(lt<0||gt<lt)?s.substring(0,gt+1):lt<0?s:s.substring(0,lt);}
@@ -490,29 +499,33 @@ public final class TraeProtocol {
             static XmlCall hold(){return new XmlCall(true,false,null,null,null);}
             static XmlCall text(){return new XmlCall(false,true,null,null,null);}
         }
-        private static final Pattern INVOKE_OPEN=Pattern.compile("^<(?:antml:)?invoke\\s+name\\s*=\\s*\"([^\"<>]+)\"\\s*>");
+        private static final Pattern INVOKE_OPEN=Pattern.compile("^<(?:antml:|[｜|]DSML[｜|])?invoke\\s+name\\s*=\\s*\"([^\"<>]+)\"\\s*>");
         private static final Pattern FUNCTION_OPEN=Pattern.compile("^<function=([^\\s<>]+?)\\s*>");
-        private static final Pattern INVOKE_CLOSE=Pattern.compile("</(?:antml:)?invoke\\s*>");
+        private static final Pattern INVOKE_CLOSE=Pattern.compile("</(?:antml:|[｜|]DSML[｜|])?invoke\\s*>");
         private static final Pattern FUNCTION_CLOSE=Pattern.compile("</function\\s*>");
-        private static final Pattern NEXT_XML=Pattern.compile("<(?:antml:)?invoke\\s+name\\s*=|<function=");
-        private static final Pattern WAIT_XML=Pattern.compile("^<(?:antml:)?(?:invoke\\s|function=)[^<>]{0,300}$");
-        private static final Pattern PARAM_OPEN=Pattern.compile("<parameter(?:\\s+name\\s*=\\s*\"([^\"]+)\"|=([^\\s>]+))\\s*>");
+        private static final Pattern NEXT_XML=Pattern.compile("<(?:antml:|[｜|]DSML[｜|])?invoke\\s+name\\s*=|<function=");
+        private static final Pattern WAIT_XML=Pattern.compile("^<(?:(?:antml:|[｜|]DSML[｜|])?invoke\\s|function=)[^<>]{0,300}$");
+        private static final Pattern PARAM_OPEN=Pattern.compile("<parameter(?:\\s+([^<>]*)|=([^\\s<>]+))\\s*>");
+        private static final Pattern PARAM_ATTR_NAME=Pattern.compile("\\bname\\s*=\\s*\"([^\"]+)\"");
+        private static final Pattern PARAM_ATTR_STRING=Pattern.compile("\\bstring\\s*=\\s*\"(true|false)\"");
         private static final Pattern PARAMETER_ANY=Pattern.compile("<parameter\\b");
         private static boolean space(char c){return c==' '||c=='\n'||c=='\r'||c=='\t';}
-        private static final String[] CLOSERS={"</antml:function_calls>","</function_calls>","</antml:invoke>","</invoke>"};
-        private static final String[] LEFTOVERS={"</tool_call>","</toolcall>","</invoke>","</antml:invoke>","</function>","</function_calls>","</antml:function_calls>"};
+        private static final String[] CLOSERS={"</antml:function_calls>","</function_calls>","</antml:invoke>","</invoke>","</｜DSML｜function_calls>","</|DSML|function_calls>","</｜DSML｜invoke>","</|DSML|invoke>","</｜DSML｜parameter>","</|DSML|parameter>","</tool_call>","</toolcall>"};
+        private static final String[] LEFTOVERS={"</tool_call>","</toolcall>","</invoke>","</antml:invoke>","</function>","</function_calls>","</antml:function_calls>","</｜DSML｜invoke>","</|DSML|invoke>","</｜DSML｜function_calls>","</|DSML|function_calls>"};
         private static boolean leftoverPrefix(String s){for(String t:LEFTOVERS)if(t.startsWith(s))return true;return false;}
         private static String closerAt(String s){for(String c:CLOSERS)if(s.startsWith(c))return c;return null;}
         private static boolean closerPrefix(String s){for(String c:CLOSERS)if(c.startsWith(s))return true;return false;}
         /* A tag of these forms still being written: held while more may come, as the plugin holds it. */
         private static boolean xmlPartial(String s){
-            for(String t:new String[]{"<function_calls>","<antml:function_calls>","<function="})if(t.startsWith(s))return true;
-            return s.matches("^<(?:antml:)?invoke\\s[^<>]*$")||s.equals("<invoke")||s.equals("<antml:invoke");
+            for(String t:new String[]{"<function_calls>","<antml:function_calls>","<｜DSML｜function_calls>","<|DSML|function_calls>","<function="})if(t.startsWith(s))return true;
+            return s.matches("^<(?:antml:|[｜|]DSML[｜|])?invoke\\s[^<>]*$")||s.equals("<invoke")||s.equals("<antml:invoke")||"<｜DSML｜invoke ".startsWith(s)||"<|DSML|invoke ".startsWith(s);
         }
-        private static boolean xmlStarts(String s){return "<invoke ".startsWith(s)||"<antml:invoke ".startsWith(s)||"<function=".startsWith(s);}
-        /* xmlCall reads an Anthropic <function_calls> wrapper and the invoke inside it, or Qwen's <function=…>. */
+        private static boolean xmlStarts(String s){return "<invoke ".startsWith(s)||"<antml:invoke ".startsWith(s)||"<｜DSML｜invoke ".startsWith(s)||"<|DSML|invoke ".startsWith(s)||"<function=".startsWith(s);}
+        private static final String[] XML_WRAPPERS={"<function_calls>","<antml:function_calls>","<｜DSML｜function_calls>","<|DSML|function_calls>"};
+        /* xmlCall reads an Anthropic/DSML function_calls wrapper and the invoke inside it, or Qwen's <function=…>. */
         private XmlCall xmlCall(String s,boolean last) throws Exception {
-            int w=s.startsWith("<function_calls>")?16:s.startsWith("<antml:function_calls>")?22:0;
+            int w=0;
+            for(String wrap:XML_WRAPPERS)if(s.startsWith(wrap)){w=wrap.length();break;}
             if(w>0){
                 String rest=s.substring(w);int i=0;
                 while(i<rest.length()&&space(rest.charAt(i)))i++;
@@ -537,7 +550,7 @@ public final class TraeProtocol {
             Matcher n=NEXT_XML.matcher(body);if(n.find()&&(stop<0||n.start()<stop)){stop=n.start();closeEnd=-1;}
             if(stop<0){if(!last)return XmlCall.hold();stop=body.length();}
             boolean whole=closeEnd>=0;
-            String region=body.substring(0,stop).replaceAll("<(/?)antml:parameter\\b","<$1parameter");
+            String region=body.substring(0,stop).replaceAll("<(/?)(?:antml:|[｜|]DSML[｜|])parameter\\b","<$1parameter");
             JSONObject args=new JSONObject();boolean closed=paramArgs(region,declared,args);
             if(!whole&&!closed){
                 if(!PARAMETER_ANY.matcher(region).find())return XmlCall.text();
@@ -545,17 +558,32 @@ public final class TraeProtocol {
             }
             return new XmlCall(false,false,declared,args.toString(),whole?body.substring(closeEnd):body.substring(stop));
         }
-        /* parameter arguments: its text where the declared schema says string, its JSON otherwise. */
+        /* parameter arguments: its text where DSML string="true" or schema says string, its JSON otherwise. */
         private boolean paramArgs(String region,String name,JSONObject args) throws Exception {
-            List<int[]> spans=new ArrayList<>();List<String> keys=new ArrayList<>();
+            List<int[]> spans=new ArrayList<>();List<String> keys=new ArrayList<>();List<Boolean> explicitStrings=new ArrayList<>();
             Matcher m=PARAM_OPEN.matcher(region);
-            while(m.find()){spans.add(new int[]{m.start(),m.end()});keys.add(m.group(1)!=null?m.group(1):m.group(2));}
+            while(m.find()){
+                String key; Boolean expStr=null;
+                if(m.group(2)!=null){key=m.group(2);}
+                else {
+                    String attrs=m.group(1)==null?"":m.group(1);
+                    Matcher nm=PARAM_ATTR_NAME.matcher(attrs);
+                    if(!nm.find())continue;
+                    key=nm.group(1);
+                    Matcher sm=PARAM_ATTR_STRING.matcher(attrs);
+                    if(sm.find())expStr="true".equals(sm.group(1));
+                }
+                spans.add(new int[]{m.start(),m.end()});keys.add(key);explicitStrings.add(expStr);
+            }
             boolean closed=!spans.isEmpty();JSONObject properties=declaredProperties.get(name);
             for(int k=0;k<spans.size();k++){
                 String v=region.substring(spans.get(k)[1],k+1<spans.size()?spans.get(k+1)[0]:region.length());
                 int c=v.indexOf("</parameter>");
                 if(c>=0)v=v.substring(0,c);else closed=false;
                 v=newlinesOff(v);
+                Boolean expStr=explicitStrings.get(k);
+                if(Boolean.TRUE.equals(expStr)){args.put(keys.get(k),v);continue;}
+                if(Boolean.FALSE.equals(expStr)){Object parsed=jsonValue(v.trim());args.put(keys.get(k),parsed==null?v:parsed);continue;}
                 JSONObject property=properties==null?null:properties.optJSONObject(keys.get(k));
                 if(property!=null&&"string".equals(property.optString("type"))){args.put(keys.get(k),v);continue;}
                 Object parsed=jsonValue(v.trim());
@@ -620,7 +648,7 @@ public final class TraeProtocol {
             c.id="call_"+UUID.randomUUID().toString().replace("-","");c.name=name;c.args=str;calls.add(c);
         }
         private List<JSONObject> complete() throws Exception {List<JSONObject> out=new ArrayList<>();drainText(out,true);
-            Set<String> ids=new HashSet<>();JSONArray arr=new JSONArray();for(int i=0;i<calls.size();i++){Call c=calls.get(i);if(c.id.isEmpty()||c.name.trim().isEmpty()||c.args.isEmpty())throw bad("incomplete native tool call");if(!ids.add(c.id))throw bad("duplicate tool call id");if(!names.contains(c.name))throw bad("unknown tool name");strictObject(c.args);arr.put(new JSONObject().put("index",i).put("id",c.id).put("type","function").put("function",new JSONObject().put("name",c.name).put("arguments",c.args)));}if(arr.length()>0)out.add(chunk(new JSONObject().put("tool_calls",arr),null));if(arr.length()>0)finishReason="tool_calls";else finishReason=resolvedFinish();out.add(chunk(new JSONObject(),finishReason));ended=true;return out;}
+            Set<String> ids=new HashSet<>();JSONArray arr=new JSONArray();for(int i=0;i<calls.size();i++){Call c=calls.get(i);if(c.id.isEmpty()||c.name.trim().isEmpty())throw bad("incomplete native tool call");String args=c.args.trim().isEmpty()?"{}":c.args;if(!ids.add(c.id))throw bad("duplicate tool call id");String resolvedName=names.contains(c.name)?c.name:declaredName(c.name);if(resolvedName==null)throw bad("unknown tool name");strictObject(args);arr.put(new JSONObject().put("index",i).put("id",c.id).put("type","function").put("function",new JSONObject().put("name",resolvedName).put("arguments",args)));}if(arr.length()>0)out.add(chunk(new JSONObject().put("tool_calls",arr),null));if(arr.length()>0)finishReason="tool_calls";else finishReason=resolvedFinish();out.add(chunk(new JSONObject(),finishReason));ended=true;return out;}
         public List<JSONObject> end() throws Exception {if(!terminal)throw bad("stream ended without terminal event");return Collections.emptyList();}
     }
 }

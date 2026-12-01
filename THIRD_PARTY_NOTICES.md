@@ -1,5 +1,37 @@
 # Third-Party Notices
 
+## Doubao Work
+
+The Doubao Work Java protocol adapters (`DoubaoWork*.java`) include material
+from [magpie-doubao-work-auth](https://github.com/miaocell/magpie-doubao-work-auth).
+The provider icon is from the [official Doubao Work website](https://www.doubao.com/work).
+
+```text
+MIT License
+
+Copyright (c) 2026 Doubao Work Magpie plugin contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## WorkBuddy
+
 This project includes pure-Java protocol adaptations for WorkBuddy growth tasks
 (`app/src/main/java/com/gaeul/allin/WorkBuddyAutoTask.java`) derived from
 `workbuddy2api-panel`, which is licensed under the MIT License:

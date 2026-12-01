@@ -55,7 +55,7 @@ public final class AccountExportSelectionOfflineTest {
             AccountTransferCodec.Document output=AccountTransferCodec.parse(bytes,"");check(output.entries.size()==1,id+" exact count");
             AccountTransferCodec.Entry row=output.entries.get(0);check(row.valid()&&id.equals(row.provider),id+" valid roundtrip");
         }
-        check(AccountTransferCodec.parse(combined.prepare(b),"").entries.size()==20,"all 20 across provider reorder");
+        check(AccountTransferCodec.parse(combined.prepare(b),"").entries.size()==21,"all 21 across provider reorder");
         int w=ids.indexOf("workbuddy");JSONArray wb=entries.get(w).getJSONArray("accounts");
         b.intervening=()->b.config.put("unrelated","updated during serialization");int attempts=b.exports;
         check(singles.get(w).prepare(b).length>0&&b.exports-attempts==2,"CAS conflict retries only with fresh selected match");

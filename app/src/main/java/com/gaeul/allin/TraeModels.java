@@ -58,6 +58,11 @@ public final class TraeModels {
         if(catalogObservedAt>0)out.put("catalogObservedAt",catalogObservedAt);
         return ModelBillingMetadata.normalize("trae",out);
     }
+    // Consumer CN models whose ordinary mode has been observed above the Dev window.
+    private static final java.util.Set<String> WIDER_CONTEXT=new java.util.HashSet<>(java.util.Arrays.asList(
+        "deepseek-v4.1-flash","deepseek-v4-flash","glm-5.4","glm-5.3","glm-5.3-flash",
+        "glm-5.3-flashx","glm-5.2","doubao-seed-2.1-pro","doubao-seed-evolving"));
+
     private static int positiveInt(Object value) {
         if (!(value instanceof Number)) return 0;
         double n=((Number)value).doubleValue();
@@ -107,6 +112,9 @@ public final class TraeModels {
             ArrayList<Entry> windowOrder=new ArrayList<>(); windowOrder.add(maxEntry); for(Entry sibling:siblings)if(sibling!=maxEntry)windowOrder.add(sibling);
             int maxWindow=0,devWindow=0; for(Entry sibling:windowOrder){if(maxWindow==0)maxWindow=window(sibling.model,"max");if(devWindow==0)devWindow=window(sibling.model,"dev");}
             if(maxWindow<=devWindow)continue;
+            JSONObject baseMeta=meta.getJSONObject(id);
+            if(WIDER_CONTEXT.contains(id.toLowerCase(java.util.Locale.ROOT)))
+                baseMeta.put("contextWindow",Math.max(baseMeta.optInt("contextWindow"),maxWindow));
             JSONObject mm=metadata(base.getValue().model,base.getValue().fn,maxDetail,catalogObservedAt);
             mm.put("function",maxEntry.fn).put("base",id).put("maxMode",true).put("contextWindow",maxWindow).put("maxSupported",true);
             models.put(alias);meta.put(alias,mm);

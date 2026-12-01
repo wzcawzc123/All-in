@@ -252,6 +252,9 @@ final class WorkBuddyAllowance {
             out.put("remaining",out.optDouble("remaining",0)+detailLeft);
         }
         long soonest=0,reset=0;double expiring=0;
+        java.util.Map<String,Double> survivingExtras=new java.util.HashMap<>();
+        java.util.Map<String,Long> survivingExpiry=new java.util.HashMap<>();
+        java.util.Set<String> ambiguousExtras=new java.util.HashSet<>();
         String subscription=sum.optString("SubscriptionPackageCode");
         for(int i=0;packages!=null&&i<packages.length();i++) {
             JSONObject p=packages.optJSONObject(i);if(p==null)continue;
@@ -262,9 +265,21 @@ final class WorkBuddyAllowance {
             long end=AccountRoutingPolicy.time(p.opt("DeductionEndTime"));if(end<=0)end=AccountRoutingPolicy.time(p.opt("ExpiredTime"));if(end<=0)end=AccountRoutingPolicy.time(p.opt("CycleEndTime"));
             if(r==null||r<=0||end<=now||(!counted.contains(code)&&!includedExtras.contains(p)))continue;
             if(soonest==0||end<soonest){soonest=end;expiring=r;}else if(end==soonest)expiring+=r;
+            if(extra.contains(code) && !code.equals(subscription)) {
+                if(survivingExtras.put(code,r)!=null)ambiguousExtras.add(code);
+                survivingExpiry.put(code,end);
+            }
         }
         if(total>0&&Double.isFinite(total)&&Double.isFinite(left)) {
-            JSONObject all=window("Total credits",total,left);if(reset>now)all.put("resetAt",reset);
+            JSONObject all=window("Total credits",total,left);
+            if(reset>now) {
+                all.put("resetAt",reset);
+                double surviving=0;
+                for(String code:survivingExtras.keySet()) {
+                    if(!ambiguousExtras.contains(code) && survivingExpiry.get(code)>reset)surviving+=survivingExtras.get(code);
+                }
+                if(surviving>0 && Double.isFinite(surviving))all.put("outlasts",Math.min(left,surviving));
+            }
             if(soonest>now&&Double.isFinite(expiring))all.put("runsOutAt",soonest).put("runsOut",Math.min(left,expiring));
             JSONArray combined=new JSONArray().put(all);for(int i=0;ws!=null&&i<ws.length();i++)combined.put(ws.getJSONObject(i).put("aside",true));out.put("windows",combined);
         }

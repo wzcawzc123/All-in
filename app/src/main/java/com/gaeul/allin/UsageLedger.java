@@ -45,9 +45,16 @@ public class UsageLedger {
     private static final String DIR = "usage";
     /** 内存里保留的天数（更早的只留在文件里） */
     private static final int MEMORY_DAYS = 90;
-    static final int MAX_RETAINED_ROWS=2048, MAX_PENDING_ROWS=512, MAX_PENDING_PATCHES=512, MAX_PATCH_CACHE=4096, MAX_PATCH_BUCKET_DEPTH=8;
+    static final int MAX_RETAINED_ROWS=2048, MAX_PENDING_ROWS=512, MAX_PENDING_PATCHES=512, MAX_PATCH_CACHE=65536, MAX_PATCH_BUCKET_DEPTH=8;
     static int patchCacheLimit = MAX_PATCH_CACHE;
     static int patchBucketDepthLimit = MAX_PATCH_BUCKET_DEPTH;
+    private static volatile long ledgerMutationSeq;
+    private static volatile String cachedSummaryKey = "";
+    private static volatile String cachedSummaryJson = "";
+    private static volatile long cachedSummaryAt;
+    private static volatile String cachedHeatmapKey = "";
+    private static volatile String cachedHeatmapJson = "";
+    private static volatile long cachedHeatmapAt;
     static final long MAX_RETAINED_BYTES=4L*1024*1024, MAX_PENDING_BYTES=1024L*1024;
     static long retainedBytes,pendingBytes,droppedPendingRows,cacheEvictions;
     static long maxFileBytes=32L*1024*1024; // Test threshold; production uses 32 MiB.
@@ -87,8 +94,8 @@ public class UsageLedger {
         void subtract(HeatCounts c) { input -= c.input; output -= c.output; requests -= c.requests; failed -= c.failed; attempts -= c.attempts; attemptFailed -= c.attemptFailed; }
         JSONObject json() { JSONObject o = new JSONObject(); o.put("tokens", input + output); o.put("input", input); o.put("output", output); o.put("requests", requests); o.put("failed", failed); o.put("attempts", attempts); o.put("attemptFailed", attemptFailed); return o; }
     }
-    private static void addHeat(Map<String, HeatCounts> index, Row r, TimeZone zone) {
-        String key = dayKey(r.t, zone);
+    private static void addHeat(Map<String, HeatCounts> index, Row r, DayKeyCache dayCache) {
+        String key = dayCache.format(r.t);
         HeatCounts c = index.get(key);
         if (c == null) { c = new HeatCounts(); index.put(key, c); }
         c.add(r);
@@ -102,6 +109,13 @@ public class UsageLedger {
     }
 
     // ---------------------------------------------------------------- 一行
+
+    private static final java.util.regex.Pattern SETTLED_CREDITS_PATTERN =
+            java.util.regex.Pattern.compile("[0-9]{1,20}(?:[.][0-9]{1,12})?");
+
+    static String validSettledCredits(String value) {
+        return value != null && !value.isEmpty() && SETTLED_CREDITS_PATTERN.matcher(value).matches() ? value : "";
+    }
 
     public static class Row {
         transient long ledgerEstimate;
@@ -153,6 +167,7 @@ public class UsageLedger {
         public boolean inputKnown, outputKnown;
         // Protocol-normalized cache hit denominator; -1 means unavailable.
         public long cacheInputTokens = -1;
+        public String settledCredits = "";
         // In-flight protocol state: Anthropic input excludes cache counters.
         public transient boolean cacheInputExcludesCache, cacheInputStyleKnown;
         public transient RecentUsageScheduler.Lease recentUsageLease;
@@ -434,11 +449,53 @@ public class UsageLedger {
                 droppedPendingRows=cacheEvictions=aggregateOverflowRows=0;gapsDirty=gapStateUncertain=false;
                 firstTimestamp=Long.MAX_VALUE;invalidLines=readErrors=persistenceErrors=uncertainWrites=0;
                 if(!baseDir.exists()&&!baseDir.mkdirs())persistenceErrors++;
-                loadGaps();generation++;ledgerMayHavePatches=true;initializing=false;LOCK.notifyAll();
+                loadGaps();generation++;ledgerMutationSeq++;fileHeatCache.clear();invalidateQueryCaches();ledgerMayHavePatches=true;initializing=false;LOCK.notifyAll();
             }
             // Deterministic init concurrency seam: records may arrive here, never counted twice.
             Runnable hook=rebuildSnapshotHook;if(hook!=null)hook.run();
             synchronized(LOCK){openWriter();}
+        }
+    }
+
+    private static void invalidateQueryCaches() {
+        cachedSummaryKey = "";
+        cachedSummaryJson = "";
+        cachedSummaryAt = 0L;
+        cachedHeatmapKey = "";
+        cachedHeatmapJson = "";
+        cachedHeatmapAt = 0L;
+    }
+
+    private static final class DayKeyCache {
+        private final Calendar cal;
+        private final SimpleDateFormat fmt;
+        private long dayStart = Long.MAX_VALUE;
+        private long dayEnd = Long.MIN_VALUE;
+        private String cached = "";
+
+        DayKeyCache(TimeZone zone) {
+            this.cal = Calendar.getInstance(zone, Locale.US);
+            this.fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+            this.fmt.setTimeZone(zone);
+        }
+
+        String format(long t) {
+            if (t >= dayStart && t < dayEnd) return cached;
+            cal.setTimeInMillis(t);
+            cal.set(Calendar.HOUR_OF_DAY, 0);
+            cal.set(Calendar.MINUTE, 0);
+            cal.set(Calendar.SECOND, 0);
+            cal.set(Calendar.MILLISECOND, 0);
+            long start = cal.getTimeInMillis();
+            cal.add(Calendar.DAY_OF_MONTH, 1);
+            long end = cal.getTimeInMillis();
+            if (t >= start && t < end) {
+                dayStart = start;
+                dayEnd = end;
+                cached = fmt.format(new Date(start));
+                return cached;
+            }
+            return fmt.format(new Date(t));
         }
     }
 
@@ -490,15 +547,52 @@ public class UsageLedger {
     // These bounds come from the rows, since files are named by the write month.
     // Only cache clean, completed scans of immutable (rotated) files.
     private static final Map<File, LedgerRange> fileRanges = new LinkedHashMap<>();
+    private static final Map<String, FileHeatSummary> fileHeatCache = new LinkedHashMap<>();
+    private static long heatPatchRevision;
+
+    // Delivery patches are stored by write date, which can differ from the affected row’s file.
+    private static void invalidateArchiveHeatFor(DeliveryPatch patch) {
+        if (!patch.isBenignDeliveredOnly()) {
+            heatPatchRevision++;
+            fileHeatCache.clear();
+        }
+    }
     private static final int MAX_FILE_RANGES = 256;
     private static volatile boolean ledgerMayHavePatches = true;
+    private static final class FileHeatSummary {
+        final long length, modified, first, last;
+        final Map<String, HeatCounts> days;
+        FileHeatSummary(long length, long modified, long first, long last, Map<String, HeatCounts> days) {
+            this.length = length; this.modified = modified; this.first = first; this.last = last; this.days = days;
+        }
+        boolean matches(long length, long modified) { return this.length == length && this.modified == modified; }
+    }
     private static final class LedgerRange {
         final long length, modified, first, last;
         final boolean hasPatches;
-        LedgerRange(long length, long modified, long first, long last, boolean hasPatches) {
-            this.length = length; this.modified = modified; this.first = first; this.last = last; this.hasPatches = hasPatches;
+        final boolean hasUntimedPatches;
+        LedgerRange(long length, long modified, long first, long last, boolean hasPatches, boolean hasUntimedPatches) {
+            this.length = length; this.modified = modified; this.first = first; this.last = last;
+            this.hasPatches = hasPatches; this.hasUntimedPatches = hasUntimedPatches;
         }
         boolean matches(long length, long modified) { return this.length == length && this.modified == modified; }
+    }
+
+    private static String internPatchToken(String s) {
+        if (s == null || s.isEmpty()) return "";
+        switch (s) {
+            case "delivered": return "delivered";
+            case "failed": return "failed";
+            case "cancelled": return "cancelled";
+            case "ok": return "ok";
+            case "upstream_aborted": return "upstream_aborted";
+            case "downstream_delivery": return "downstream_delivery";
+            case "downstream": return "downstream";
+            case "downstream_write_failed": return "downstream_write_failed";
+            case "downstream_cancelled": return "downstream_cancelled";
+            case "conversion": return "conversion";
+            default: return s;
+        }
     }
 
     private static final class DeliveryPatch {
@@ -521,15 +615,21 @@ public class UsageLedger {
             this.requestId = requestId;
             this.attempt = attempt;
             this.t = t;
-            this.deliveryStatus = deliveryStatus == null ? "" : deliveryStatus;
+            this.deliveryStatus = internPatchToken(deliveryStatus);
             this.status = status;
             this.err = err == null ? "" : err;
-            this.failurePhase = failurePhase == null ? "" : failurePhase;
-            this.transportKind = transportKind == null ? "" : transportKind;
-            this.failureReason = failureReason == null ? "" : failureReason;
-            this.bridgeStatus = bridgeStatus == null ? "" : bridgeStatus;
+            this.failurePhase = internPatchToken(failurePhase);
+            this.transportKind = internPatchToken(transportKind);
+            this.failureReason = internPatchToken(failureReason);
+            this.bridgeStatus = internPatchToken(bridgeStatus);
         }
         String key() { return requestId + "#" + attempt; }
+        boolean isBenignDeliveredOnly() {
+            return "delivered".equals(deliveryStatus) && status < 400
+                    && err.isEmpty() && failurePhase.isEmpty()
+                    && transportKind.isEmpty() && failureReason.isEmpty()
+                    && bridgeStatus.isEmpty();
+        }
         void apply(Row r) {
             if (r == null) return;
             boolean delivered = "delivered".equals(deliveryStatus);
@@ -686,48 +786,202 @@ public class UsageLedger {
         int inWindowLines;
     }
 
+    private interface BoundedLineConsumer {
+        /** Return false to stop scanning early. */
+        boolean accept(String line);
+    }
+
+    /**
+     * Fast 16KB buffered chunked line reader for bounded [0..prefix) ledger scans.
+     * Avoids per-character synchronized BufferedReader.read() calls while enforcing
+     * the exact byte prefix, EOF detection on truncated files, and 512KB line limit.
+     */
+    private static void forEachBoundedLine(File f, long prefix, BoundedLineConsumer consumer) throws IOException {
+        final int maxLineChars = 512 * 1024;
+        char[] cbuf = new char[16384];
+        StringBuilder lineBuf = new StringBuilder(1024);
+        boolean skipLf = false;
+        try (InputStream raw = new FileInputStream(f);
+             InputStream bounded = new java.io.FilterInputStream(raw) {
+                 long left = prefix;
+                 public int read() throws IOException {
+                     if (left <= 0L) return -1;
+                     int n = in.read();
+                     if (n < 0) throw new EOFException("Ledger file shortened");
+                     left--;
+                     return n;
+                 }
+                 public int read(byte[] b, int off, int len) throws IOException {
+                     if (len == 0) return 0;
+                     if (left <= 0L) return -1;
+                     int n = in.read(b, off, (int) Math.min(left, len));
+                     if (n < 0) throw new EOFException("Ledger file shortened");
+                     left -= n;
+                     return n;
+                 }
+             };
+             InputStreamReader reader = new InputStreamReader(new java.io.BufferedInputStream(bounded, 16384), "UTF-8")) {
+            int n;
+            while ((n = reader.read(cbuf, 0, cbuf.length)) != -1) {
+                for (int p = 0; p < n; p++) {
+                    char ch = cbuf[p];
+                    if (skipLf) {
+                        skipLf = false;
+                        if (ch == '\n') continue;
+                    }
+                    if (ch == '\r' || ch == '\n') {
+                        if (ch == '\r') skipLf = true;
+                        if (lineBuf.length() > 0) {
+                            String line = lineBuf.toString();
+                            lineBuf.setLength(0);
+                            if (!consumer.accept(line)) return;
+                        }
+                    } else {
+                        if (lineBuf.length() >= maxLineChars) throw new IOException("Ledger line limit exceeded");
+                        lineBuf.append(ch);
+                    }
+                }
+            }
+            if (lineBuf.length() > 0) {
+                consumer.accept(lineBuf.toString());
+            }
+        }
+    }
+
+    private static final String AMBIGUOUS_KEY = "\0AMBIGUOUS";
+
+    /** Fast timestamp extraction for standard toJsonLine rows; returns -1 on any ambiguity. */
+    private static long fastExtractRowTimestamp(String trimmed) {
+        int len = trimmed.length();
+        if (len < 16 || !trimmed.startsWith("{\"t\":") || trimmed.charAt(len - 1) != '}' || trimmed.indexOf("\"prov\":") < 0) {
+            return -1L;
+        }
+        int i = 5;
+        long val = 0L;
+        int digits = 0;
+        while (i < len) {
+            char c = trimmed.charAt(i);
+            if (c >= '0' && c <= '9') {
+                val = val * 10L + (c - '0');
+                if (++digits > 18) return -1L;
+                i++;
+            } else if (c == ',' || c == '}') {
+                return digits > 0 ? val : -1L;
+            } else {
+                return -1L;
+            }
+        }
+        return -1L;
+    }
+
+    /** Fast requestId#attempt extraction for bucket filtering; returns null if no requestId, AMBIGUOUS_KEY on escapes/ambiguity. */
+    private static String fastExtractRowKey(String trimmed) {
+        int idx = trimmed.indexOf("\"requestId\":\"");
+        if (idx < 0) {
+            return trimmed.indexOf("\"requestId\"") >= 0 ? AMBIGUOUS_KEY : null;
+        }
+        int start = idx + 13;
+        int end = start;
+        int len = trimmed.length();
+        while (end < len) {
+            char c = trimmed.charAt(end);
+            if (c == '\\') return AMBIGUOUS_KEY;
+            if (c == '"') break;
+            end++;
+        }
+        if (end >= len || end == start) return end == start ? null : AMBIGUOUS_KEY;
+        String reqId = trimmed.substring(start, end);
+        int attempt = 1;
+        int aIdx = trimmed.indexOf("\"attempt\":");
+        if (aIdx >= 0) {
+            int p = aIdx + 10;
+            while (p < len && trimmed.charAt(p) == ' ') p++;
+            boolean neg = false;
+            if (p < len && trimmed.charAt(p) == '-') { neg = true; p++; }
+            int aVal = 0;
+            int aDigits = 0;
+            while (p < len) {
+                char c = trimmed.charAt(p);
+                if (c >= '0' && c <= '9') {
+                    aVal = aVal * 10 + (c - '0');
+                    if (++aDigits > 9) return AMBIGUOUS_KEY;
+                    p++;
+                } else if (c == ',' || c == '}' || c == ' ') {
+                    break;
+                } else {
+                    return AMBIGUOUS_KEY;
+                }
+            }
+            if (aDigits == 0) return AMBIGUOUS_KEY;
+            attempt = neg ? -aVal : aVal;
+        }
+        return reqId + "#" + attempt;
+    }
+
+    private static boolean isFastBenignDeliveredPatchLine(String rawLine) {
+        return rawLine.indexOf("\"deliveryStatus\":\"delivered\"") >= 0
+                && rawLine.indexOf("\"st\":") < 0
+                && rawLine.indexOf("\"err\":") < 0
+                && rawLine.indexOf("\"failurePhase\":") < 0
+                && rawLine.indexOf("\"transportKind\":") < 0
+                && rawLine.indexOf("\"failureReason\":") < 0
+                && rawLine.indexOf("\"bridgeStatus\":") < 0;
+    }
+
     private static PatchScanResult scanPatches(File[] files, long[] lengths, long[] modified, LedgerRange[] ranges,
                                              List<DeliveryPatch> pendingPatches, long from, long through,
-                                             BucketFilter filter, boolean checkDisk) {
-        PatchScanResult res = new PatchScanResult();
+                                             BucketFilter filter, boolean checkDisk, boolean skipBenignDelivered) {
+        final PatchScanResult res = new PatchScanResult();
         if (checkDisk) {
             for (int i = 0; i < files.length; i++) {
                 File f = files[i];
                 if (!f.getName().startsWith("ledger-") || !f.getName().endsWith(".jsonl")) continue;
                 LedgerRange known = ranges[i];
-                if (known != null && known.matches(lengths[i], modified[i]) && !known.hasPatches) continue;
+                if (known != null && known.matches(lengths[i], modified[i])) {
+                    if (!known.hasPatches) continue;
+                    if (!known.hasUntimedPatches && (known.last < from || known.first > through)) continue;
+                }
                 final long prefix = lengths[i];
-                try (InputStream raw = new FileInputStream(f);
-                     InputStream bounded = new java.io.FilterInputStream(raw) {
-                         long left = prefix;
-                         public int read() throws IOException { if (left <= 0) return -1; int n = in.read(); if (n < 0) throw new EOFException("Ledger file shortened"); left--; return n; }
-                         public int read(byte[] b, int off, int len) throws IOException { if (len == 0) return 0; if (left <= 0) return -1; int n = in.read(b, off, (int) Math.min(left, len)); if (n < 0) throw new EOFException("Ledger file shortened"); left -= n; return n; }
-                     };
-                     BoundedSseReader reader = new BoundedSseReader(new InputStreamReader(bounded, "UTF-8"), 512 * 1024)) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        DeliveryPatch patch = parseDeliveryPatch(line.trim());
-                        if (patch == null) continue;
+                try {
+                    forEachBoundedLine(f, prefix, rawLine -> {
+                        if (rawLine.indexOf("\"_patch\"") < 0) return true;
+                        if (skipBenignDelivered && isFastBenignDeliveredPatchLine(rawLine)) {
+                            res.anyFileHasPatches = true;
+                            return true;
+                        }
+                        String trimmed = rawLine.trim();
+                        if (filter != null) {
+                            String fastKey = fastExtractRowKey(trimmed);
+                            if (fastKey != null && fastKey != AMBIGUOUS_KEY && !filter.matches(fastKey)) {
+                                res.anyFileHasPatches = true;
+                                return true;
+                            }
+                        }
+                        DeliveryPatch patch = parseDeliveryPatch(trimmed);
+                        if (patch == null) return true;
                         res.anyFileHasPatches = true;
-                        if (patch.t > 0 && (patch.t < from || patch.t > through)) continue;
+                        if (skipBenignDelivered && patch.isBenignDeliveredOnly()) return true;
+                        if (patch.t > 0 && (patch.t < from || patch.t > through)) return true;
                         String key = patch.key();
-                        if (filter != null && !filter.matches(key)) continue;
+                        if (filter != null && !filter.matches(key)) return true;
                         res.inWindowLines++;
-                        if (res.overflowed) continue;
+                        if (res.overflowed) return true;
                         if (res.patches == null) res.patches = new LinkedHashMap<>();
                         if (res.patches.size() >= Math.max(1, patchCacheLimit) && !res.patches.containsKey(key)) {
                             res.overflowed = true;
                             res.patches = null;
-                            continue;
+                            return true;
                         }
                         res.patches.put(key, patch);
-                    }
+                        return true;
+                    });
                 } catch (Exception ignored) { }
             }
         }
         if (pendingPatches != null && !pendingPatches.isEmpty()) {
             for (DeliveryPatch patch : pendingPatches) {
                 if (patch == null) continue;
+                if (skipBenignDelivered && patch.isBenignDeliveredOnly()) continue;
                 if (patch.t > 0 && (patch.t < from || patch.t > through)) continue;
                 String key = patch.key();
                 if (filter != null && !filter.matches(key)) continue;
@@ -755,10 +1009,15 @@ public class UsageLedger {
     }
 
     private static long visitRows(long from, long through, RowVisitor visitor) {
-        return visitRowsWithState(from, through, visitor).firstInTime;
+        return visitRowsWithState(from, through, true, visitor).firstInTime;
     }
 
     private static VisitResult visitRowsWithState(long from, long through, RowVisitor visitor) {
+        return visitRowsWithState(from, through, false, visitor);
+    }
+
+    private static VisitResult visitRowsWithState(long from, long through, boolean failurePatchesOnly, RowVisitor visitor) {
+        final boolean skipBenignDelivered = failurePatchesOnly && patchCacheLimit == MAX_PATCH_CACHE;
         final File[] files;
         final long[] lengths, modified;
         final LedgerRange[] ranges;
@@ -786,7 +1045,7 @@ public class UsageLedger {
         PatchScanResult initialScan = null;
         int buckets = 1;
         if (checkPatches || !pendingPatches.isEmpty()) {
-            initialScan = scanPatches(files, lengths, modified, ranges, pendingPatches, from, through, null, checkPatches);
+            initialScan = scanPatches(files, lengths, modified, ranges, pendingPatches, from, through, null, checkPatches, skipBenignDelivered);
             if (!initialScan.anyFileHasPatches && pendingPatches.isEmpty()) {
                 synchronized (LOCK) {
                     if (generation == scanGeneration && unpersisted.isEmpty() && unpersistedPatches.isEmpty()) {
@@ -815,7 +1074,7 @@ public class UsageLedger {
             for (int bucket = 0; bucket < buckets; bucket++) {
                 BucketFilter filter = new BucketFilter(buckets, bucket, 0, null);
                 visitBucketNode(files, lengths, modified, ranges, scanGeneration, from, through, visitor,
-                        pendingPatches, checkPatches, filter, bucket == 0, 1, metadataDone, stats, patchOverflow);
+                        pendingPatches, checkPatches, skipBenignDelivered, filter, bucket == 0, 1, metadataDone, stats, patchOverflow);
             }
             bad = stats[0]; errors = stats[1]; first = stats[2]; firstInTime = stats[3];
         }
@@ -823,7 +1082,7 @@ public class UsageLedger {
         if (!pendingPatches.isEmpty() && !pending.isEmpty()) {
             pendingPatchMap = new LinkedHashMap<>();
             for (DeliveryPatch p : pendingPatches) {
-                if (p != null) pendingPatchMap.put(p.key(), p);
+                if (p != null && !(skipBenignDelivered && p.isBenignDeliveredOnly())) pendingPatchMap.put(p.key(), p);
             }
         }
         for (Row r : pending) {
@@ -845,16 +1104,16 @@ public class UsageLedger {
 
     private static void visitBucketNode(File[] files, long[] lengths, long[] modified, LedgerRange[] ranges,
                                         long scanGeneration, long from, long through, RowVisitor visitor,
-                                        List<DeliveryPatch> pendingPatches, boolean checkPatches,
+                                        List<DeliveryPatch> pendingPatches, boolean checkPatches, boolean skipBenignDelivered,
                                         BucketFilter filter, boolean includeLegacy, int depth,
                                         boolean[] metadataDone, long[] stats, boolean[] patchOverflow) {
-        PatchScanResult scan = scanPatches(files, lengths, modified, ranges, pendingPatches, from, through, filter, checkPatches);
+        PatchScanResult scan = scanPatches(files, lengths, modified, ranges, pendingPatches, from, through, filter, checkPatches, skipBenignDelivered);
         if (scan.overflowed && depth <= Math.max(0, patchBucketDepthLimit)) {
             int fanout = 4;
             for (int sub = 0; sub < fanout; sub++) {
                 BucketFilter child = new BucketFilter(fanout, sub, depth, filter);
                 visitBucketNode(files, lengths, modified, ranges, scanGeneration, from, through, visitor,
-                        pendingPatches, checkPatches, child, includeLegacy && sub == 0, depth + 1, metadataDone, stats, patchOverflow);
+                        pendingPatches, checkPatches, skipBenignDelivered, child, includeLegacy && sub == 0, depth + 1, metadataDone, stats, patchOverflow);
             }
             return;
         }
@@ -889,53 +1148,81 @@ public class UsageLedger {
                 }
                 continue;
             }
-            long fileFirst = Long.MAX_VALUE, fileLast = Long.MIN_VALUE, badBefore = bad;
-            boolean fileHasPatches = false;
-            try (InputStream raw = new FileInputStream(f);
-                 InputStream bounded = new java.io.FilterInputStream(raw) {
-                     long left = prefix;
-                     public int read() throws java.io.IOException { if (left <= 0) return -1; int n = in.read(); if (n < 0) throw new EOFException("Ledger file shortened"); left--; return n; }
-                     public int read(byte[] b, int off, int len) throws java.io.IOException { if (len == 0) return 0; if (left <= 0) return -1; int n = in.read(b, off, (int) Math.min(left, len)); if (n < 0) throw new EOFException("Ledger file shortened"); left -= n; return n; }
-                 };
-                 BoundedSseReader reader = new BoundedSseReader(new InputStreamReader(bounded, "UTF-8"), 512 * 1024)) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    String trimmed = line.trim();
-                    DeliveryPatch patch = parseDeliveryPatch(trimmed);
-                    if (patch != null) {
-                        fileHasPatches = true;
-                        if (trackMetadata && patch.t > 0) {
-                            fileFirst = Math.min(fileFirst, patch.t);
-                            fileLast = Math.max(fileLast, patch.t);
+            final long[] fileFirstRef = {Long.MAX_VALUE};
+            final long[] fileLastRef = {Long.MIN_VALUE};
+            final long[] badRef = {bad};
+            final long[] firstInTimeRef = {firstInTime};
+            final long badBefore = bad;
+            final boolean[] fileHasPatchesRef = {false};
+            final boolean[] fileHasUntimedPatchesRef = {false};
+            try {
+                forEachBoundedLine(f, prefix, rawLine -> {
+                    String trimmed = rawLine.trim();
+                    if (trimmed.isEmpty()) return true;
+                    if (rawLine.indexOf("\"_patch\"") >= 0) {
+                        DeliveryPatch patch = parseDeliveryPatch(trimmed);
+                        if (patch != null) {
+                            fileHasPatchesRef[0] = true;
+                            if (patch.t > 0) {
+                                if (trackMetadata) {
+                                    fileFirstRef[0] = Math.min(fileFirstRef[0], patch.t);
+                                    fileLastRef[0] = Math.max(fileLastRef[0], patch.t);
+                                }
+                            } else {
+                                fileHasUntimedPatchesRef[0] = true;
+                            }
+                            return true;
                         }
-                        continue;
+                    }
+                    long fastT = fastExtractRowTimestamp(trimmed);
+                    if (fastT > 0L && (fastT < from || fastT > through)) {
+                        if (trackMetadata) {
+                            fileFirstRef[0] = Math.min(fileFirstRef[0], fastT);
+                            if (fastT <= through) firstInTimeRef[0] = Math.min(firstInTimeRef[0], fastT);
+                            fileLastRef[0] = Math.max(fileLastRef[0], fastT);
+                        }
+                        return true;
+                    }
+                    if (filter != null && !trackMetadata) {
+                        String fastKey = fastExtractRowKey(trimmed);
+                        if (fastKey != AMBIGUOUS_KEY) {
+                            boolean inBucketFast = fastKey == null ? includeLegacy : filter.matches(fastKey);
+                            if (!inBucketFast) return true;
+                        }
                     }
                     Row r = parse(trimmed);
-                    if (r == null || r.t <= 0) { if (trackMetadata) bad++; continue; }
+                    if (r == null || r.t <= 0) { if (trackMetadata) badRef[0]++; return true; }
                     if (trackMetadata) {
-                        fileFirst = Math.min(fileFirst, r.t);
-                        if (r.t <= through) firstInTime = Math.min(firstInTime, r.t);
-                        fileLast = Math.max(fileLast, r.t);
+                        fileFirstRef[0] = Math.min(fileFirstRef[0], r.t);
+                        if (r.t <= through) firstInTimeRef[0] = Math.min(firstInTimeRef[0], r.t);
+                        fileLastRef[0] = Math.max(fileLastRef[0], r.t);
                     }
-                    if (r.t < from || r.t > through) continue;
+                    if (r.t < from || r.t > through) return true;
                     String rowKey = (r.requestId == null || r.requestId.isEmpty()) ? null : (r.requestId + "#" + r.attempt);
                     boolean inBucket = filter == null ? true : (rowKey == null ? includeLegacy : filter.matches(rowKey));
-                    if (!inBucket) continue;
+                    if (!inBucket) return true;
                     if (patches != null && rowKey != null) {
                         DeliveryPatch p = patches.get(rowKey);
                         if (p != null) p.apply(r);
                     }
                     visitor.accept(r);
-                }
+                    return true;
+                });
+                bad = badRef[0];
+                firstInTime = firstInTimeRef[0];
                 if (trackMetadata && bad == badBefore) synchronized (LOCK) {
                     if (generation == scanGeneration && !f.equals(currentFile) && f.length() == prefix && f.lastModified() == modified[i]) {
                         if (fileRanges.size() >= MAX_FILE_RANGES && !fileRanges.containsKey(f))
                             fileRanges.remove(fileRanges.keySet().iterator().next());
-                        fileRanges.put(f, new LedgerRange(prefix, modified[i], fileFirst, fileLast, fileHasPatches));
+                        fileRanges.put(f, new LedgerRange(prefix, modified[i], fileFirstRef[0], fileLastRef[0], fileHasPatchesRef[0], fileHasUntimedPatchesRef[0]));
                     }
                 }
-            } catch (Exception e) { if (trackMetadata) errors++; }
-            if (trackMetadata) first = Math.min(first, fileFirst);
+            } catch (Exception e) {
+                bad = badRef[0];
+                firstInTime = firstInTimeRef[0];
+                if (trackMetadata) errors++;
+            }
+            if (trackMetadata) first = Math.min(first, fileFirstRef[0]);
         }
         return trackMetadata ? new long[]{bad, errors, first, firstInTime} : null;
     }
@@ -1004,17 +1291,142 @@ public class UsageLedger {
             this.patchBucketOverflow = patchBucketOverflow;
         }
     }
+    private static final class SequencedRow {
+        final Row row;
+        final long seq;
+        SequencedRow(Row row, long seq) { this.row = row; this.seq = seq; }
+    }
+    private static int compareSequencedAsc(SequencedRow a, SequencedRow b) {
+        int c = Long.compare(a.row.t, b.row.t);
+        return c != 0 ? c : Long.compare(a.seq, b.seq);
+    }
+    /** Hydrates delivery patches for a small bounded set of rows (<=1000) without ever overflowing patchCacheLimit. */
+    private static void applyTargetedPatchesForRows(List<Row> rows, File[] files, long[] lengths, List<DeliveryPatch> pendingPatches) {
+        if (rows == null || rows.isEmpty()) return;
+        final Map<String, List<Row>> byKey = new LinkedHashMap<>();
+        for (Row r : rows) {
+            if (r == null || r.requestId == null || r.requestId.isEmpty()) continue;
+            String k = r.requestId + "#" + r.attempt;
+            byKey.computeIfAbsent(k, ignored -> new ArrayList<>(1)).add(r);
+        }
+        if (byKey.isEmpty()) return;
+        final Map<String, DeliveryPatch> matched = new LinkedHashMap<>();
+        if (files != null && lengths != null) {
+            for (int i = 0; i < files.length; i++) {
+                File f = files[i];
+                if (!f.getName().startsWith("ledger-") || !f.getName().endsWith(".jsonl")) continue;
+                try {
+                    forEachBoundedLine(f, lengths[i], rawLine -> {
+                        if (rawLine.indexOf("\"_patch\"") < 0) return true;
+                        String trimmed = rawLine.trim();
+                        String fk = fastExtractRowKey(trimmed);
+                        if (fk != null && fk != AMBIGUOUS_KEY && !byKey.containsKey(fk)) return true;
+                        DeliveryPatch patch = parseDeliveryPatch(trimmed);
+                        if (patch != null && byKey.containsKey(patch.key())) {
+                            matched.put(patch.key(), patch);
+                        }
+                        return true;
+                    });
+                } catch (Exception ignored) { }
+            }
+        }
+        if (pendingPatches != null) {
+            for (DeliveryPatch p : pendingPatches) {
+                if (p != null && byKey.containsKey(p.key())) matched.put(p.key(), p);
+            }
+        }
+        for (Map.Entry<String, DeliveryPatch> e : matched.entrySet()) {
+            List<Row> targets = byKey.get(e.getKey());
+            if (targets != null) {
+                for (Row r : targets) e.getValue().apply(r);
+            }
+        }
+    }
+
     private static List<Row> newest(long from,long through,int limit){return newestFiltered(from,through,limit,false,null);}
     private static FilteredRowsResult newestFilteredWithState(long from,long through,int limit,boolean failedOnly,String providerFilter){
         final int cap=Math.max(1,limit);
         final String provMatch=providerFilter==null?null:providerFilter.trim();
-        final java.util.PriorityQueue<Row> heap=new java.util.PriorityQueue<>(cap,Comparator.comparingLong(r->r.t));
-        VisitResult visit = visitRowsWithState(from,through,r->{
+        // Fast reverse-chronological path for unbounded recent-sessions queries in production:
+        // scans newest files first and skips archives only when their scanned time bounds prove it safe,
+        // and resolves patches only for the <=cap winning rows (never hits patchCacheLimit overflow).
+        if (from == Long.MIN_VALUE && through == Long.MAX_VALUE && !failedOnly
+                && (provMatch == null || provMatch.isEmpty()) && patchCacheLimit == MAX_PATCH_CACHE) {
+            final File[] files;
+            final long[] lengths, modified;
+            final LedgerRange[] ranges;
+            final List<Row> pending;
+            final List<DeliveryPatch> pendingPatches;
+            final File activeFile;
+            synchronized (LOCK) {
+                files = sortLedgerFiles(baseDir == null ? null : baseDir.listFiles());
+                lengths = new long[files.length];
+                modified = new long[files.length];
+                ranges = new LedgerRange[files.length];
+                activeFile = currentFile;
+                for (int i = 0; i < files.length; i++) {
+                    File file = files[i];
+                    lengths[i] = file.length();
+                    modified[i] = file.lastModified();
+                    if (!file.equals(activeFile)) ranges[i] = fileRanges.get(file);
+                }
+                pending = new ArrayList<>(unpersisted);
+                pendingPatches = unpersistedPatches.isEmpty() ? Collections.emptyList() : new ArrayList<>(unpersistedPatches.values());
+            }
+            final java.util.PriorityQueue<SequencedRow> heap = new java.util.PriorityQueue<>(cap, UsageLedger::compareSequencedAsc);
+            final long[] seq = {((long) files.length + 1) << 32};
+            for (Row r : pending) {
+                SequencedRow sr = new SequencedRow(r, ++seq[0]);
+                if (heap.size() < cap) heap.add(sr);
+                else if (compareSequencedAsc(sr, heap.peek()) > 0) { heap.poll(); heap.add(sr); }
+            }
+            for (int i = files.length - 1; i >= 0; i--) {
+                File f = files[i];
+                if (!f.getName().startsWith("ledger-") || !f.getName().endsWith(".jsonl")) continue;
+                if (heap.size() >= cap) {
+                    long minKept = heap.peek().row.t;
+                    LedgerRange known = ranges[i];
+                    if (known != null && known.matches(lengths[i], modified[i]) && known.last < minKept) continue;
+
+                }
+                seq[0] = ((long) i + 1) << 32;
+                try {
+                    forEachBoundedLine(f, lengths[i], rawLine -> {
+                        if (rawLine.indexOf("\"_patch\"") >= 0) return true;
+                        String trimmed = rawLine.trim();
+                        if (trimmed.isEmpty()) return true;
+                        if (heap.size() >= cap) {
+                            long fastT = fastExtractRowTimestamp(trimmed);
+                            if (fastT > 0L && fastT < heap.peek().row.t) return true;
+                        }
+                        Row r = parse(trimmed);
+                        if (r == null || r.t <= 0L) return true;
+                        SequencedRow sr = new SequencedRow(r, ++seq[0]);
+                        if (heap.size() < cap) heap.add(sr);
+                        else if (compareSequencedAsc(sr, heap.peek()) > 0) { heap.poll(); heap.add(sr); }
+                        return true;
+                    });
+                } catch (Exception ignored) { }
+            }
+            List<SequencedRow> sorted = new ArrayList<>(heap);
+            sorted.sort((a, b) -> compareSequencedAsc(b, a));
+            List<Row> out = new ArrayList<>(sorted.size());
+            for (SequencedRow sr : sorted) out.add(sr.row);
+            applyTargetedPatchesForRows(out, files, lengths, pendingPatches);
+            return new FilteredRowsResult(out, false);
+        }
+        final java.util.PriorityQueue<SequencedRow> heap=new java.util.PriorityQueue<>(cap,UsageLedger::compareSequencedAsc);
+        final long[] seq={0L};
+        VisitResult visit = visitRowsWithState(from,through,false,r->{
             if(failedOnly && !r.failed())return;
             if(provMatch!=null && !provMatch.isEmpty() && !provMatch.equalsIgnoreCase(r.prov))return;
-            if(heap.size()<cap)heap.add(r);else if(r.t>heap.peek().t){heap.poll();heap.add(r);}
+            SequencedRow sr=new SequencedRow(r,++seq[0]);
+            if(heap.size()<cap)heap.add(sr);else if(compareSequencedAsc(sr,heap.peek())>0){heap.poll();heap.add(sr);}
         });
-        List<Row> out=new ArrayList<>(heap);out.sort((a,b)->Long.compare(b.t,a.t));
+        List<SequencedRow> sorted=new ArrayList<>(heap);
+        sorted.sort((a,b)->compareSequencedAsc(b,a));
+        List<Row> out=new ArrayList<>(sorted.size());
+        for(SequencedRow sr:sorted)out.add(sr.row);
         return new FilteredRowsResult(out, visit.patchBucketOverflow);
     }
     private static List<Row> newestFiltered(long from,long through,int limit,boolean failedOnly,String providerFilter){
@@ -1062,6 +1474,7 @@ public class UsageLedger {
             }
             flushPendingPatchesLocked();
             if(!append(r))queue(r);retain(r);
+            ledgerMutationSeq++;
         }
         // Notify owning gateway instance directly outside LOCK without touching global StatsHooks used by tests,
         // and clear transient references immediately so static cache rows never pin server/request state.
@@ -1111,13 +1524,17 @@ public class UsageLedger {
     public static void flushPending() {
         synchronized (LOCK) {
             if (baseDir == null) return;
+            boolean changed = false;
             while (!unpersisted.isEmpty()) {
                 Row pending = unpersisted.get(0);
                 if (!append(pending)) break;
                 unpersisted.remove(0);
                 pendingBytes -= estimate(pending);
+                changed = true;
             }
+            int beforePatches = unpersistedPatches.size();
             flushPendingPatchesLocked();
+            if (changed || unpersistedPatches.size() != beforePatches) ledgerMutationSeq++;
         }
     }
 
@@ -1145,6 +1562,7 @@ public class UsageLedger {
                     nextDelivery, (delivered && !conversionPatch) ? 0 : (finalStatus >= 400 ? finalStatus : 502),
                     safeErr, phase, tr, reason, bStatus);
             patch.apply(r);
+            invalidateArchiveHeatFor(patch);
             if (r.ledgerPersisted && !patch.requestId.isEmpty()) {
                 ledgerMayHavePatches = true;
                 flushPendingPatchesLocked();
@@ -1152,6 +1570,7 @@ public class UsageLedger {
                     queuePatchLocked(patch);
                 }
             }
+            ledgerMutationSeq++;
         }
     }
 
@@ -1166,6 +1585,7 @@ public class UsageLedger {
                     nextDelivery, 0, "", "", "", "",
                     nextBridge.isEmpty() ? "upstream_aborted" : nextBridge);
             patch.apply(r);
+            invalidateArchiveHeatFor(patch);
             if (r.ledgerPersisted && !patch.requestId.isEmpty()) {
                 ledgerMayHavePatches = true;
                 flushPendingPatchesLocked();
@@ -1173,6 +1593,7 @@ public class UsageLedger {
                     queuePatchLocked(patch);
                 }
             }
+            ledgerMutationSeq++;
         }
     }
 
@@ -1242,6 +1663,7 @@ public class UsageLedger {
             if (r.req != null && !r.req.isEmpty()) o.put("req", r.req);
             if (r.effectiveInputKnown()) o.put("in", r.in);
             if (r.effectiveOutputKnown()) o.put("out", r.out);
+            if (!r.settledCredits.isEmpty()) o.put("settledCredits",r.settledCredits);
             if (r.isLegacy() || "known".equals(r.cacheSource) || "estimated".equals(r.cacheSource) || "partial".equals(r.cacheSource)) {
                 o.put("cr", r.cacheRead); o.put("cw", r.cacheWrite);
             }
@@ -1286,6 +1708,7 @@ public class UsageLedger {
             r.attempt = o.optInt("attempt", 1); r.terminal = o.optBoolean("terminal", true);
             r.inputKnown = o.optBoolean("inputKnown", false); r.outputKnown = o.optBoolean("outputKnown", false);
             r.cacheInputTokens = o.optLong("cacheInputTokens", -1);
+            r.settledCredits=validSettledCredits(o.optString("settledCredits",""));
             r.usageSource = o.optString("usageSource", ""); r.cacheSource = o.optString("cacheSource", ""); r.reasoningSource = o.optString("reasoningSource", "");
             if ("partial".equals(r.cacheSource)) r.cacheInputTokens = -1;
             r.t = o.optLong("t", 0);
@@ -1326,10 +1749,25 @@ public class UsageLedger {
      * @param group 按什么维度拆分：model / provider
      */
     public static JSONObject summary(int days, String group) {
-        return summary(days, group, System.currentTimeMillis(), TimeZone.getDefault());
+        long now = System.currentTimeMillis();
+        TimeZone zone = TimeZone.getDefault();
+        long seqBefore = ledgerMutationSeq;
+        String today = dayKey(now, zone);
+        String cacheKey = seqBefore + "|" + days + "|" + group + "|" + zone.getID() + "|" + today + "|" + patchCacheLimit + "|" + patchBucketDepthLimit;
+        if (cacheKey.equals(cachedSummaryKey) && !cachedSummaryJson.isEmpty() && (now - cachedSummaryAt) < 10_000L) {
+            try { return new JSONObject(cachedSummaryJson); } catch (Exception ignored) { }
+        }
+        JSONObject out = summary(days, group, now, zone);
+        if (ledgerMutationSeq == seqBefore) {
+            cachedSummaryKey = cacheKey;
+            cachedSummaryJson = out.toString();
+            cachedSummaryAt = now;
+        }
+        return out;
     }
 
     static JSONObject summary(int days, String group, long now, TimeZone zone) {
+        final DayKeyCache dayCache = new DayKeyCache(zone);
         Calendar start = Calendar.getInstance(zone, Locale.US);
         start.setTimeInMillis(now);
         start.set(Calendar.HOUR_OF_DAY, 0); start.set(Calendar.MINUTE, 0); start.set(Calendar.SECOND, 0); start.set(Calendar.MILLISECOND, 0);
@@ -1346,9 +1784,14 @@ public class UsageLedger {
         final boolean[] hourTokensRecorded = new boolean[24];
         Map<String, Integer> errCount = new LinkedHashMap<String, Integer>();
         final int[] rows = {0};
+        final java.util.PriorityQueue<SequencedRow> recentHeap = new java.util.PriorityQueue<>(50, UsageLedger::compareSequencedAsc);
+        final long[] recentSeq = {0L};
 
-        VisitResult visit = visitRowsWithState(from,now,r -> {
+        VisitResult visit = visitRowsWithState(from,now,true,r -> {
                     rows[0]++;
+                    SequencedRow sr = new SequencedRow(r, ++recentSeq[0]);
+                    if (recentHeap.size() < 50) recentHeap.add(sr);
+                    else if (compareSequencedAsc(sr, recentHeap.peek()) > 0) { recentHeap.poll(); recentHeap.add(sr); }
                     total.add(r);
                     String key = "model".equals(group)
                             ? (r.model == null || r.model.isEmpty() ? "未知" : r.model)
@@ -1359,7 +1802,7 @@ public class UsageLedger {
                         by.put(key, t);
                     }
                     t.add(r);
-                    String day = dayKey(r.t, zone);
+                    String day = dayCache.format(r.t);
                     Totals d = byDay.get(day);
                     if (d == null) {
                         d = new Totals();
@@ -1484,7 +1927,32 @@ public class UsageLedger {
             out.put("daily", daily);
 
             JSONArray recent = new JSONArray();
-            List<Row> all = newest(from,now,50);
+            List<SequencedRow> sortedRecent = new ArrayList<>(recentHeap);
+            sortedRecent.sort((a, b) -> compareSequencedAsc(b, a));
+            List<Row> all = new ArrayList<>(sortedRecent.size());
+            for (SequencedRow sr : sortedRecent) all.add(sr.row);
+            if (patchCacheLimit == MAX_PATCH_CACHE && !all.isEmpty()) {
+                boolean needsDeliveryHydrate = false;
+                for (Row r : all) {
+                    if (r.requestId != null && !r.requestId.isEmpty() && !r.failed()
+                            && (r.deliveryStatus == null || r.deliveryStatus.isEmpty() || "unknown".equals(r.deliveryStatus))) {
+                        needsDeliveryHydrate = true;
+                        break;
+                    }
+                }
+                if (needsDeliveryHydrate) {
+                    File[] patchFiles;
+                    long[] patchLens;
+                    List<DeliveryPatch> pPatches;
+                    synchronized (LOCK) {
+                        patchFiles = sortLedgerFiles(baseDir == null ? null : baseDir.listFiles());
+                        patchLens = new long[patchFiles.length];
+                        for (int idx = 0; idx < patchFiles.length; idx++) patchLens[idx] = patchFiles[idx].length();
+                        pPatches = unpersistedPatches.isEmpty() ? Collections.emptyList() : new ArrayList<>(unpersistedPatches.values());
+                    }
+                    applyTargetedPatchesForRows(all, patchFiles, patchLens, pPatches);
+                }
+            }
             for (int i = 0; i < all.size() && i < 50; i++) {
                 Row r = all.get(i);
                 JSONObject o = new JSONObject();
@@ -1504,6 +1972,7 @@ public class UsageLedger {
                 o.put("in", r.effectiveInputKnown() ? r.in : JSONObject.NULL);
                 o.put("out", r.effectiveOutputKnown() ? r.out : JSONObject.NULL);
                 o.put("inputKnown", r.effectiveInputKnown()); o.put("outputKnown", r.effectiveOutputKnown());
+                if (!r.settledCredits.isEmpty()) o.put("settledCredits",r.settledCredits);
                 o.put("cacheRead", !r.isLegacy() && !"known".equals(r.cacheSource) && !"estimated".equals(r.cacheSource) && !"partial".equals(r.cacheSource) ? JSONObject.NULL : r.cacheRead);
                 o.put("ms", r.ms);
                 o.put("status", r.status);
@@ -1571,22 +2040,194 @@ public class UsageLedger {
 
     private static JSONObject heatmapInternal(Long fixedNow,TimeZone zone) {
         long now=fixedNow==null?System.currentTimeMillis():fixedNow;
+        final DayKeyCache dayCache = new DayKeyCache(zone);
+        final long seqBefore = ledgerMutationSeq;
+        String cacheKey = null;
+        if (fixedNow == null) {
+            cacheKey = seqBefore + "|" + zone.getID() + "|" + dayCache.format(now) + "|" + patchCacheLimit + "|" + patchBucketDepthLimit;
+            if (cacheKey.equals(cachedHeatmapKey) && !cachedHeatmapJson.isEmpty() && (now - cachedHeatmapAt) < 10_000L) {
+                try { return new JSONObject(cachedHeatmapJson); } catch (Exception ignored) { }
+            }
+        }
         Calendar start=Calendar.getInstance(zone,Locale.US);start.setTimeInMillis(now);start.set(Calendar.HOUR_OF_DAY,0);start.set(Calendar.MINUTE,0);start.set(Calendar.SECOND,0);start.set(Calendar.MILLISECOND,0);
         start.add(Calendar.DAY_OF_MONTH,-((start.get(Calendar.DAY_OF_WEEK)+5)%7)-52*7);
         final Map<String,HeatCounts> counts=new LinkedHashMap<>();
-        VisitResult visit = visitRowsWithState(start.getTimeInMillis(), now, r -> addHeat(counts, r, zone));
+        final long windowFrom = start.getTimeInMillis();
+        VisitResult visit;
+        if (patchCacheLimit == MAX_PATCH_CACHE) {
+            visit = scanHeatmapWithArchiveCache(windowFrom, now, zone, dayCache, counts);
+        } else {
+            visit = visitRowsWithState(windowFrom, now, false, r -> addHeat(counts, r, dayCache));
+        }
         final long[] first = {visit.firstInTime};
-        synchronized(LOCK){for(LostBucket bucket:lostHours.values())if(bucket.min>=start.getTimeInMillis()&&bucket.max<=now){String k=dayKey(bucket.min,zone);HeatCounts c=counts.get(k);if(c==null){c=new HeatCounts();counts.put(k,c);}c.add(bucket.heat);first[0]=Math.min(first[0],bucket.min);}}
-        JSONArray days=new JSONArray();HeatCounts total=new HeatCounts();String end=dayKey(now,zone);
-        for(Calendar c=(Calendar)start.clone();;c.add(Calendar.DAY_OF_MONTH,1)){String date=dayKey(c.getTimeInMillis(),zone);if(date.compareTo(end)>0)break;HeatCounts count=counts.get(date);if(count==null)count=new HeatCounts();total.add(count);days.put(count.json().put("date",date));}
-        JSONObject out=new JSONObject().put("ok",true).put("timezone",zone.getID()).put("start",dayKey(start.getTimeInMillis(),zone)).put("end",end).put("weeks",53).put("days",days).put("totals",total.json()).put("firstRecordedDate",first[0]==Long.MAX_VALUE?JSONObject.NULL:dayKey(first[0],zone));
+        synchronized(LOCK){for(LostBucket bucket:lostHours.values())if(bucket.min>=start.getTimeInMillis()&&bucket.max<=now){String k=dayCache.format(bucket.min);HeatCounts c=counts.get(k);if(c==null){c=new HeatCounts();counts.put(k,c);}c.add(bucket.heat);first[0]=Math.min(first[0],bucket.min);}}
+        JSONArray days=new JSONArray();HeatCounts total=new HeatCounts();String end=dayCache.format(now);
+        for(Calendar c=(Calendar)start.clone();;c.add(Calendar.DAY_OF_MONTH,1)){String date=dayCache.format(c.getTimeInMillis());if(date.compareTo(end)>0)break;HeatCounts count=counts.get(date);if(count==null)count=new HeatCounts();total.add(count);days.put(count.json().put("date",date));}
+        JSONObject out=new JSONObject().put("ok",true).put("timezone",zone.getID()).put("start",dayCache.format(start.getTimeInMillis())).put("end",end).put("weeks",53).put("days",days).put("totals",total.json()).put("firstRecordedDate",first[0]==Long.MAX_VALUE?JSONObject.NULL:dayCache.format(first[0]));
         synchronized(LOCK){out.put("invalidLines",invalidLines).put("readErrors",readErrors).put("persistenceErrors",persistenceErrors).put("uncertainWrites",uncertainWrites);}
         JSONObject stObj = storageState();
         if (visit.patchBucketOverflow) {
             stObj.put("complete", false).put("patchBucketOverflow", true);
             out.put("warning", "账本补丁分桶达到深度上限，部分记录的转换/交付状态可能不完整");
         }
-        return out.put("storage", stObj).put("generatedAt", now);
+        out.put("storage", stObj).put("generatedAt", now);
+        if (cacheKey != null && ledgerMutationSeq == seqBefore) {
+            cachedHeatmapKey = cacheKey;
+            cachedHeatmapJson = out.toString();
+            cachedHeatmapAt = now;
+        }
+        return out;
+    }
+
+    /**
+     * Scans 53-week heatmap using per-file immutable summaries for rotated archive files,
+     * so long-lived users with many months of history only scan the active currentFile on repeat reads.
+     */
+    private static VisitResult scanHeatmapWithArchiveCache(long from, long through, TimeZone zone,
+                                                           DayKeyCache dayCache, Map<String, HeatCounts> counts) {
+        final File[] allFiles;
+        final long[] allLengths, allModified;
+        final LedgerRange[] allRanges;
+        final File activeFile;
+        final List<Row> pending;
+        final List<DeliveryPatch> pendingPatches;
+        final long scanGeneration;
+        final long scanHeatPatchRevision;
+        final boolean checkPatches;
+        final List<File> uncachedFileList = new ArrayList<>();
+        final List<Long> uncachedLenList = new ArrayList<>();
+        final List<Long> uncachedModList = new ArrayList<>();
+        final List<LedgerRange> uncachedRangeList = new ArrayList<>();
+        long firstInTime = Long.MAX_VALUE;
+        final String zoneId = zone.getID();
+
+        synchronized (LOCK) {
+            allFiles = sortLedgerFiles(baseDir == null ? null : baseDir.listFiles());
+            allLengths = new long[allFiles.length];
+            allModified = new long[allFiles.length];
+            allRanges = new LedgerRange[allFiles.length];
+            activeFile = currentFile;
+            scanHeatPatchRevision = heatPatchRevision;
+            for (int i = 0; i < allFiles.length; i++) {
+                File f = allFiles[i];
+                long len = f.length();
+                long mod = f.lastModified();
+                allLengths[i] = len;
+                allModified[i] = mod;
+                if (!f.equals(activeFile)) allRanges[i] = fileRanges.get(f);
+                if (!f.equals(activeFile)) {
+                    FileHeatSummary cached = fileHeatCache.get(f.getAbsolutePath() + "|" + zoneId);
+                    if (cached != null && cached.matches(len, mod)) {
+                        if (cached.first <= through) firstInTime = Math.min(firstInTime, cached.first);
+                        if (cached.last >= from && cached.first <= through) {
+                            String startDay = dayCache.format(from);
+                            String endDay = dayCache.format(through);
+                            for (Map.Entry<String, HeatCounts> e : cached.days.entrySet()) {
+                                String dk = e.getKey();
+                                if (dk.compareTo(startDay) < 0 || dk.compareTo(endDay) > 0) continue;
+                                HeatCounts target = counts.get(dk);
+                                if (target == null) { target = new HeatCounts(); counts.put(dk, target); }
+                                target.add(e.getValue());
+                            }
+                        }
+                        continue;
+                    }
+                }
+                uncachedFileList.add(f);
+                uncachedLenList.add(len);
+                uncachedModList.add(mod);
+                uncachedRangeList.add(allRanges[i]);
+            }
+            pending = new ArrayList<>(unpersisted);
+            pendingPatches = unpersistedPatches.isEmpty() ? Collections.emptyList() : new ArrayList<>(unpersistedPatches.values());
+            scanGeneration = generation;
+            checkPatches = ledgerMayHavePatches;
+        }
+
+        long totalBad = 0L, totalErrors = 0L, firstOverall = firstInTime;
+        // One shared failure-only patch scan covers cross-file month-boundary patches too.
+        PatchScanResult sharedFailurePatches = null;
+        if (!uncachedFileList.isEmpty() && (checkPatches || !pendingPatches.isEmpty())) {
+            sharedFailurePatches = scanPatches(allFiles, allLengths, allModified, allRanges, pendingPatches,
+                    Long.MIN_VALUE, Long.MAX_VALUE, null, checkPatches, true);
+            if (sharedFailurePatches.overflowed) {
+                counts.clear();
+                return visitRowsWithState(from, through, true, r -> addHeat(counts, r, dayCache));
+            }
+        }
+        final long archiveFreezeCutoff = through - 86_400_000L;
+        for (int idx = 0; idx < uncachedFileList.size(); idx++) {
+            File f = uncachedFileList.get(idx);
+            long len = uncachedLenList.get(idx);
+            long mod = uncachedModList.get(idx);
+            LedgerRange rng = uncachedRangeList.get(idx);
+            boolean isArchive = !f.equals(activeFile);
+            File[] singleF = new File[]{f};
+            long[] singleL = new long[]{len};
+            long[] singleM = new long[]{mod};
+            LedgerRange[] singleR = new LedgerRange[]{rng};
+            long scanFrom = isArchive ? Long.MIN_VALUE : from;
+            long scanThrough = isArchive ? Long.MAX_VALUE : through;
+            PatchScanResult ps = sharedFailurePatches;
+            final Map<String, HeatCounts> perFileDays = isArchive ? new LinkedHashMap<>() : null;
+            final long[] fileFirstRef = {Long.MAX_VALUE};
+            final long[] fileLastRef = {Long.MIN_VALUE};
+            RowVisitor fileVisitor = r -> {
+                if (isArchive) {
+                    fileFirstRef[0] = Math.min(fileFirstRef[0], r.t);
+                    fileLastRef[0] = Math.max(fileLastRef[0], r.t);
+                    addHeat(perFileDays, r, dayCache);
+                }
+                if (r.t >= from && r.t <= through) addHeat(counts, r, dayCache);
+            };
+            long[] stats = visitFilesForBucket(singleF, singleL, singleM, singleR,
+                    scanGeneration, scanFrom, scanThrough, fileVisitor, ps == null ? null : ps.patches,
+                    null, true, new long[]{0L, 0L, Long.MAX_VALUE, Long.MAX_VALUE});
+            totalBad += stats[0];
+            totalErrors += stats[1];
+            firstOverall = Math.min(firstOverall, stats[2]);
+            if (stats[3] <= through) firstInTime = Math.min(firstInTime, stats[3]);
+            if (isArchive && fileFirstRef[0] <= through) firstInTime = Math.min(firstInTime, fileFirstRef[0]);
+            if (isArchive && stats[0] == 0L && stats[1] == 0L
+                    && (fileLastRef[0] == Long.MIN_VALUE || fileLastRef[0] < archiveFreezeCutoff)) {
+                synchronized (LOCK) {
+                    if (generation == scanGeneration && heatPatchRevision == scanHeatPatchRevision
+                            && !f.equals(currentFile) && f.length() == len && f.lastModified() == mod) {
+                        String ck = f.getAbsolutePath() + "|" + zoneId;
+                        if (fileHeatCache.size() >= MAX_FILE_RANGES && !fileHeatCache.containsKey(ck)) {
+                            fileHeatCache.remove(fileHeatCache.keySet().iterator().next());
+                        }
+                        fileHeatCache.put(ck, new FileHeatSummary(len, mod,
+                                fileFirstRef[0] == Long.MAX_VALUE ? stats[2] : fileFirstRef[0],
+                                fileLastRef[0], perFileDays));
+                    }
+                }
+            }
+        }
+        Map<String, DeliveryPatch> pendingPatchMap = null;
+        if (!pendingPatches.isEmpty() && !pending.isEmpty()) {
+            pendingPatchMap = new LinkedHashMap<>();
+            for (DeliveryPatch p : pendingPatches) {
+                if (p != null && !p.isBenignDeliveredOnly()) pendingPatchMap.put(p.key(), p);
+            }
+        }
+        for (Row r : pending) {
+            if (pendingPatchMap != null && r.requestId != null && !r.requestId.isEmpty()) {
+                DeliveryPatch p = pendingPatchMap.get(r.requestId + "#" + r.attempt);
+                if (p != null) p.apply(r);
+            }
+            firstOverall = Math.min(firstOverall, r.t);
+            if (r.t <= through) firstInTime = Math.min(firstInTime, r.t);
+            if (r.t >= from && r.t <= through) addHeat(counts, r, dayCache);
+        }
+        synchronized (LOCK) {
+            if (generation == scanGeneration) {
+                invalidLines = totalBad;
+                readErrors = totalErrors;
+                firstTimestamp = Math.min(firstTimestamp, firstOverall);
+            }
+        }
+        return new VisitResult(firstInTime, false);
     }
 
     static boolean isInitialized() {
@@ -1598,6 +2239,237 @@ public class UsageLedger {
     /** Cumulative all-time totals [requests, tokens, failed] across retained and lost ledger buckets. */
     public static long[] allTimeTotals() {
         return totalsSince(0L);
+    }
+
+    /**
+     * Immutable point-in-time file prefix & in-memory baseline for live counter hydration.
+     * Capturing this snapshot under LOCK takes <1ms and partitions historical rows [0..lengths[i])
+     * cleanly from any live rows appended after startup so async hydration never double-counts or loses rows.
+     */
+    static final class LiveTotalsSnapshot {
+        final File[] files;
+        final long[] lengths;
+        final long totalBytes;
+        final long baseRequests;
+        final long baseTokens;
+
+        LiveTotalsSnapshot(File[] files, long[] lengths, long totalBytes, long baseRequests, long baseTokens) {
+            this.files = files;
+            this.lengths = lengths;
+            this.totalBytes = totalBytes;
+            this.baseRequests = baseRequests;
+            this.baseTokens = baseTokens;
+        }
+    }
+
+    static LiveTotalsSnapshot captureLiveTotalsSnapshot() {
+        final File[] files;
+        final long[] lengths;
+        long totalBytes = 0L;
+        long baseRequests = 0L;
+        long baseTokens = 0L;
+        synchronized (LOCK) {
+            files = sortLedgerFiles(baseDir == null ? null : baseDir.listFiles());
+            lengths = new long[files.length];
+            for (int i = 0; i < files.length; i++) {
+                long len = files[i].length();
+                lengths[i] = len;
+                if (len > 0L) totalBytes += len;
+            }
+            for (LostBucket lost : lostHours.values()) {
+                baseRequests += lost.totals.requests;
+                baseTokens += lost.totals.tokens();
+            }
+            for (Row r : unpersisted) {
+                if (r.isTerminal()) baseRequests++;
+                if (r.countTokens()) baseTokens += r.countedTokens();
+            }
+        }
+        return new LiveTotalsSnapshot(files, lengths, totalBytes, baseRequests, baseTokens);
+    }
+
+    /**
+     * Single-pass O(N) scan of [requests, tokens] for a captured LiveTotalsSnapshot.
+     * DeliveryPatch lines never alter isTerminal() or countedTokens() for requestId-bearing rows,
+     * so skipping patch buckets avoids O(N^2) disk re-reads on large ledgers (>4096 patches).
+     * Returns null if cancelled mid-scan.
+     */
+    static long[] scanLiveTotals(LiveTotalsSnapshot snap, java.util.function.BooleanSupplier cancelled) {
+        if (snap == null) return new long[]{0L, 0L};
+        long requests = snap.baseRequests;
+        long tokens = snap.baseTokens;
+        final int maxLineChars = 512 * 1024;
+        char[] cbuf = new char[16384];
+        StringBuilder lineBuf = new StringBuilder(1024);
+        int lineCount = 0;
+        for (int i = 0; i < snap.files.length; i++) {
+            if (cancelled != null && cancelled.getAsBoolean()) return null;
+            File f = snap.files[i];
+            final long prefix = snap.lengths[i];
+            if (prefix <= 0L || !f.getName().startsWith("ledger-") || !f.getName().endsWith(".jsonl")) continue;
+            lineBuf.setLength(0);
+            boolean skipLf = false;
+            try (InputStream raw = new FileInputStream(f);
+                 InputStream bounded = new java.io.FilterInputStream(raw) {
+                     long left = prefix;
+                     public int read() throws IOException {
+                         if (left <= 0L) return -1;
+                         int n = in.read();
+                         if (n < 0) throw new EOFException("Ledger file shortened");
+                         left--;
+                         return n;
+                     }
+                     public int read(byte[] b, int off, int len) throws IOException {
+                         if (len == 0) return 0;
+                         if (left <= 0L) return -1;
+                         int n = in.read(b, off, (int) Math.min(left, len));
+                         if (n < 0) throw new EOFException("Ledger file shortened");
+                         left -= n;
+                         return n;
+                     }
+                 };
+                 InputStreamReader reader = new InputStreamReader(new java.io.BufferedInputStream(bounded, 16384), "UTF-8")) {
+                int n;
+                while ((n = reader.read(cbuf, 0, cbuf.length)) != -1) {
+                    for (int p = 0; p < n; p++) {
+                        char ch = cbuf[p];
+                        if (skipLf) {
+                            skipLf = false;
+                            if (ch == '\n') continue;
+                        }
+                        if (ch == '\r' || ch == '\n') {
+                            if (ch == '\r') skipLf = true;
+                            if (lineBuf.length() > 0) {
+                                if ((++lineCount & 255) == 0 && cancelled != null && cancelled.getAsBoolean()) return null;
+                                long[] delta = countLiveRowLine(lineBuf.toString());
+                                requests += delta[0];
+                                tokens += delta[1];
+                                lineBuf.setLength(0);
+                            }
+                        } else {
+                            if (lineBuf.length() >= maxLineChars) throw new IOException("Ledger line limit exceeded");
+                            lineBuf.append(ch);
+                        }
+                    }
+                }
+                if (lineBuf.length() > 0) {
+                    if (cancelled != null && cancelled.getAsBoolean()) return null;
+                    long[] delta = countLiveRowLine(lineBuf.toString());
+                    requests += delta[0];
+                    tokens += delta[1];
+                }
+            } catch (Exception ignored) { }
+        }
+        return new long[]{requests, tokens};
+    }
+
+    private static long[] countLiveRowLine(String rawLine) {
+        String trimmed = rawLine == null ? "" : rawLine.trim();
+        if (trimmed.isEmpty() || !trimmed.startsWith("{") || trimmed.contains("\"_patch\"")) return new long[]{0L, 0L};
+        Row r = parse(trimmed);
+        if (r == null || r.t <= 0L) return new long[]{0L, 0L};
+        long req = r.isTerminal() ? 1L : 0L;
+        long tok = r.countTokens() ? r.countedTokens() : 0L;
+        return new long[]{req, tok};
+    }
+
+    /** /api/quota 单次扫描快照：同一次账本遍历同时产出 totals / providers / hourly，避免重复全扫磁盘。 */
+    public static final class QuotaSnapshot {
+        public final long since;
+        public final long[] totals;
+        public final JSONArray providers;
+        public final JSONArray hourly;
+
+        QuotaSnapshot(long since, long[] totals, JSONArray providers, JSONArray hourly) {
+            this.since = since;
+            this.totals = totals;
+            this.providers = providers;
+            this.hourly = hourly;
+        }
+    }
+
+    public static QuotaSnapshot quotaSnapshot(int days) {
+        long from = System.currentTimeMillis() - (long) days * 86400000L;
+        final long[] result = {0L, 0L, 0L};
+        final Map<String, long[]> agg = new LinkedHashMap<String, long[]>();
+        final long[] tok = new long[24];
+        final long[] req = new long[24];
+        visitRows(from, Long.MAX_VALUE, r -> {
+            boolean terminal = r.isTerminal();
+            boolean failed = terminal && r.failed();
+            boolean countTok = r.countTokens();
+            long countedTok = countTok ? r.countedTokens() : 0L;
+
+            if (terminal) {
+                result[0]++;
+                if (failed) result[2]++;
+            }
+            if (countTok) result[1] += countedTok;
+
+            String k = r.prov == null || r.prov.isEmpty() ? "未知" : r.prov;
+            long[] a = agg.get(k);
+            if (a == null) {
+                a = new long[]{0L, 0L, 0L, 0L};
+                agg.put(k, a);
+            }
+            if (terminal) {
+                a[0]++;
+                if (failed) a[2]++;
+                if (r.ms > 0) a[3] += r.ms;
+            }
+            if (countTok) a[1] += countedTok;
+
+            if (r.hour >= 0 && r.hour <= 23) {
+                if (terminal) req[r.hour]++;
+                if (countTok) tok[r.hour] += countedTok;
+            }
+        });
+        synchronized (LOCK) {
+            long[] gap = {0L, 0L, 0L, 0L};
+            for (LostBucket lost : lostHours.values()) {
+                if (lost.min >= from) {
+                    long lReq = lost.totals.requests;
+                    long lTok = lost.totals.tokens();
+                    long lFail = lost.totals.failed;
+                    result[0] += lReq;
+                    result[1] += lTok;
+                    result[2] += lFail;
+                    gap[0] += lReq;
+                    gap[1] += lTok;
+                    gap[2] += lFail;
+                    gap[3] += lost.totals.msSum;
+                    Calendar c = Calendar.getInstance();
+                    c.setTimeInMillis(lost.min);
+                    int hour = c.get(Calendar.HOUR_OF_DAY);
+                    tok[hour] += lTok;
+                    req[hour] += lReq;
+                }
+            }
+            if (gap[0] > 0 || gap[1] > 0) agg.put("（存储失败：明细未知）", gap);
+        }
+        JSONArray providersOut = new JSONArray();
+        for (Map.Entry<String, long[]> e : agg.entrySet()) {
+            long pReq = e.getValue()[0];
+            long pFail = e.getValue()[2];
+            long pOk = pReq - pFail;
+            JSONObject o = new JSONObject();
+            o.put("providerId", e.getKey());
+            o.put("requests", pReq);
+            o.put("tokens", e.getValue()[1]);
+            o.put("failures", pFail);
+            o.put("successRate", pReq == 0 ? 100 : Math.round(pOk * 1000.0 / pReq) / 10.0);
+            o.put("avgLatencyMs", pReq == 0 ? 0 : Math.round((double) e.getValue()[3] / pReq));
+            providersOut.put(o);
+        }
+        JSONArray hourlyOut = new JSONArray();
+        for (int h = 0; h < 24; h++) {
+            JSONObject o = new JSONObject();
+            o.put("hour", h);
+            o.put("tokens", tok[h]);
+            o.put("requests", req[h]);
+            hourlyOut.put(o);
+        }
+        return new QuotaSnapshot(from, result, providersOut, hourlyOut);
     }
 
     /** 导出 CSV（给「导出 CSV」用） */

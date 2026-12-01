@@ -98,6 +98,11 @@ public final class ModelBillingMetadata {
             JSONObject pricing=raw.optJSONObject("pricing"); JSONObject premium=pricing==null?null:pricing.optJSONObject("premium_requests");
             rate=premium==null?null:number(premium.opt("multiplier"),true);source="pricing.premium_requests.multiplier";break;
         }
+        case "doubao-work": {
+            rate=number(raw.opt("doubaoRate"),true); source="doubaoRate";
+            if(rate==null) { rate=number(raw.opt("multiplier"),true); source="saved_catalog.multiplier"; }
+            break;
+        }
         default: return out;
         }
         JSONObject previousBilling=raw.optJSONObject("billing");

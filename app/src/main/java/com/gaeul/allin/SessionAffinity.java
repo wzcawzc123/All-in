@@ -106,8 +106,11 @@ public final class SessionAffinity {
     /** Process-keyed opaque fingerprint for short-lived request metadata. */
     public String fingerprint(String value) {
         if (value==null || value.trim().isEmpty() || value.length()>1024) return "";
+        return fingerprintBytes(value.getBytes(StandardCharsets.UTF_8));
+    }
+    String fingerprintBytes(byte[] value) {
         try { Mac mac=Mac.getInstance("HmacSHA256"); mac.init(new SecretKeySpec(secret,"HmacSHA256"));
-            byte[] digest=mac.doFinal(value.getBytes(StandardCharsets.UTF_8)); StringBuilder out=new StringBuilder(64);
+            byte[] digest=mac.doFinal(value); StringBuilder out=new StringBuilder(64);
             for(byte b:digest) out.append(Character.forDigit((b>>>4)&15,16)).append(Character.forDigit(b&15,16));
             return out.toString();
         } catch(Exception e) { throw new IllegalStateException(e); }

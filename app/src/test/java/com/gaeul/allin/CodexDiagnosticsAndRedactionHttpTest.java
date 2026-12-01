@@ -156,14 +156,22 @@ public final class CodexDiagnosticsAndRedactionHttpTest {
     }
 
     private static JSONObject rowByRequestId(int port, String requestId) throws Exception {
-        Reply r = call(port, "/api/sessions?limit=50", null, null);
-        check(r.status == 200, "sessions status=" + r.status);
-        JSONArray list = new JSONObject(r.body).getJSONArray("sessions");
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject item = list.getJSONObject(i);
-            if (requestId.equals(item.optString("requestId"))) return item;
+        long deadline = System.currentTimeMillis() + 1500L;
+        String lastBody = "";
+        while (true) {
+            Reply r = call(port, "/api/sessions?limit=50", null, null);
+            check(r.status == 200, "sessions status=" + r.status);
+            lastBody = r.body;
+            JSONArray list = new JSONObject(r.body).getJSONArray("sessions");
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.getJSONObject(i);
+                if (requestId.equals(item.optString("requestId"))) return item;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                throw new AssertionError("Missing session row for requestId=" + requestId + " in " + lastBody);
+            }
+            Thread.sleep(15L);
         }
-        throw new AssertionError("Missing session row for requestId=" + requestId + " in " + r.body);
     }
 
     private static JSONObject rowSettledByRequestId(int port, String requestId) throws Exception {

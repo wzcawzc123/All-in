@@ -1339,8 +1339,8 @@
     details.card > summary::after {content:'›';font-size:22px;font-weight:400;color:var(--text-faint);line-height:1;flex:none;margin-left:auto;transition:transform .16s ease}
     details.card[open] > summary::after {transform:rotate(90deg)}
     details.card:not([open]) > summary {margin-bottom:0!important}
-    #account-manage-modal,#dup-account-modal {background:rgba(10,15,25,.38)!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
-    #account-manage-modal > div,#dup-account-modal > div {background:var(--card-bg)!important;border:1px solid var(--card-border)!important;border-radius:28px!important;box-shadow:0 18px 64px rgba(0,0,0,.18)!important;max-height:calc(100dvh - 40px)}
+    #account-manage-modal,#dup-account-modal,#port-conflict-modal {background:rgba(10,15,25,.38)!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+    #account-manage-modal > div,#dup-account-modal > div,#port-conflict-modal > div {background:var(--card-bg)!important;border:1px solid var(--card-border)!important;border-radius:28px!important;box-shadow:0 18px 64px rgba(0,0,0,.18)!important;max-height:calc(100dvh - 40px)}
     #account-manage-modal > div > div:last-child {background:var(--fill-3)!important;flex-wrap:wrap;gap:10px}
     #acc-modal-list {min-height:0;overscroll-behavior:contain}
     #account-manage-modal button:not(.btn),#inapp-login-modal button:not(.btn) {min-width:40px;min-height:40px;background:var(--fill)!important;color:var(--text)!important;border-radius:999px!important}
@@ -5585,6 +5585,47 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
             </div>
           </div>
         </div>
+
+        <!-- 8. 豆包工作 (字节办公模式) -->
+        <div class="card" data-provider-id="doubao-work">
+          <div class="pv-head">
+            <div class="pv-brand">
+              <span data-provider-logo="doubao-work"></span>
+              <div>
+                <b class="pv-name">豆包工作</b>
+                <span class="pv-sub">电脑版办公模式（aid=497858）· 实时倍率同步 · 工具调用 &amp; 图片 · 临时会话自动清理</span>
+              </div>
+            </div>
+            <div class="pv-head-right">
+              <span id="badge-count-doubao-work" class="badge" onclick="manageProviderAccounts('doubao-work')">账号 0</span><span class="badge badge-success">已接入</span>
+            </div>
+          </div>
+          <div class="pv-dock">
+            <div class="pv-primary-row">
+              <button type="button" class="btn pv-btn-cta" onclick="triggerPlatformLogin('doubao-work')"><span class="pv-btn-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span><span>登录账号</span></button>
+              <button type="button" class="btn pv-btn-glass" data-account-file-action="import" onclick="promptImportAccount('doubao-work')"><span class="pv-btn-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导入账号</span></button>
+            </div>
+            <div class="pv-util-dock">
+              <button type="button" id="endpoint-probe-button-doubao-work" class="btn pv-util-btn" onclick="providerEndpointProbe('doubao-work')"><span class="pv-util-dot" aria-hidden="true"></span><span class="pv-btn-label">端点探测</span></button>
+              <button type="button" class="btn pv-util-btn" onclick="syncUniversalModels('doubao-work')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></span><span>同步官方模型</span></button>
+              <button type="button" class="btn pv-util-btn" onclick="promptPasteDoubaoCookie()"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></span><span>粘贴 Cookie</span></button>
+              <button type="button" class="btn pv-util-btn" data-account-file-action="export" onclick="exportAccount('doubao-work')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导出账号</span></button>
+            </div>
+          </div>
+          <div id="endpoint-probe-status-doubao-work" class="pv-telemetry" role="status" aria-live="polite">仅探测官方固定地址，不改变路由。</div>
+          <div id="acc-pool-doubao-work" class="pv-pool" hidden></div>
+          <div class="pv-models-box">
+            <div class="pv-models-head">
+              <span id="model-pool-summary-doubao-work" class="pv-sub" style="margin:0;">官方云端模型池:</span>
+            </div>
+            <div id="models-tags-doubao-work" class="pv-models-tags">
+              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+            </div>
+          </div>
+          <div class="pv-card-note">
+            支持应用内官方登录或粘贴浏览器完整 Cookie（须含 <code>sessionid</code> / <code>sessionid_ss</code>）；每日签到状态仅只读展示（不会自动触发会作废额度的网页签到接口），如需领每日 200 额度请使用豆包电脑版。
+          </div>
+        </div>
         <!-- 卡片列表结束 -->
       </div>
 
@@ -6063,6 +6104,35 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               </div>
             </div>
           </div>
+
+          <!-- 监听端口：仅在端口冲突需共存时显式修改，默认 3425 -->
+          <div class="card insight-acc-card" id="port-card">
+            <button type="button" class="insight-acc-trigger" aria-expanded="false" aria-controls="insight-acc-port" onclick="toggleInsightAcc(this)">
+              <span class="insight-acc-left">
+                <span class="insight-acc-title">🔌 监听端口</span>
+                <span class="insight-acc-desc">默认 3425；仅在与其他网关冲突需共存时修改</span>
+              </span>
+              <span class="insight-acc-right">
+                <span class="insight-acc-badge" id="insight-badge-port">默认 :3425</span>
+                <span class="advanced-card-arrow" aria-hidden="true">›</span>
+              </span>
+            </button>
+            <div class="insight-acc-body" id="insight-acc-port" hidden inert>
+              <div class="insight-acc-inner">
+                <p style="font-size:12px;color:var(--text-muted);line-height:1.6;margin:10px 0 12px;">
+                  默认 <code>3425</code> 与 ETA 等客户端预设一致，不会随备份导入被改写。仅当手机里需要同时运行其他占用 3425 的网关（如 Magpie）时再修改；切换后请到「接入」页同步更新客户端地址。
+                </p>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <input type="number" id="gateway-port-input" min="1024" max="65535" step="1" value="3425" placeholder="1024–65535" style="flex:1;min-width:0;">
+                  <button type="button" class="btn btn-primary" style="flex:0 0 auto;min-height:40px;padding:0 14px !important;" onclick="applyCustomGatewayPort()">💾 应用并重启</button>
+                </div>
+                <div style="display:flex;gap:8px;margin-top:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+                  <button type="button" class="btn" id="gateway-port-reset-btn" style="font-size:12px;min-height:34px;padding:0 12px !important;" onclick="resetDefaultGatewayPort()" disabled>↩️ 恢复默认 3425</button>
+                  <span id="gateway-port-status" style="font-size:11.5px;color:var(--text-muted);"></span>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- ==================== 分段 3：运行与明细 ==================== -->
@@ -6456,11 +6526,49 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           };
 
           if (canAsync) {
-            // 异步桥：不阻塞 JS 线程，慢接口（同步官方模型等）也不会把页面卡死
+            // 异步桥：不阻塞 JS 线程，慢接口（同步官方模型等）也不会把页面卡死；
+            // 仅对幂等 GET 在极端瞬时 bridge busy 时做短退避重试，写操作绝不自动重放。
+            const signal = init && init.signal;
+            const retryDelays = [250, 600];
+            const isBridgeBusyRaw = (rawResp) => {
+              try {
+                const obj = JSON.parse(rawResp);
+                return !!(obj && obj.status === 503 && obj.error === 'bridge busy');
+              } catch (_) { return false; }
+            };
+            const waitRetry = (ms) => new Promise((res, rej) => {
+              if (signal && signal.aborted) {
+                const err = new Error('The operation was aborted.');
+                err.name = 'AbortError';
+                rej(err);
+                return;
+              }
+              let onAbort = null;
+              const t = setTimeout(() => {
+                if (signal && onAbort) { try { signal.removeEventListener('abort', onAbort); } catch (_) {} }
+                res();
+              }, ms);
+              if (signal && typeof signal.addEventListener === 'function') {
+                onAbort = () => {
+                  clearTimeout(t);
+                  const err = new Error('The operation was aborted.');
+                  err.name = 'AbortError';
+                  rej(err);
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+              }
+            });
             return new Promise((resolve, reject) => {
-              bridgeCall(method, path, body, init && init.signal).then(raw => {
-                try { resolve(toResponse(raw)); } catch (e) { reject(e); }
-              }, reject);
+              const attempt = (idx) => {
+                bridgeCall(method, path, body, signal).then(raw => {
+                  if (method === 'GET' && idx < retryDelays.length && isBridgeBusyRaw(raw) && !(signal && signal.aborted)) {
+                    waitRetry(retryDelays[idx]).then(() => attempt(idx + 1), reject);
+                    return;
+                  }
+                  try { resolve(toResponse(raw)); } catch (e) { reject(e); }
+                }, reject);
+              };
+              attempt(0);
             });
           }
           try {
@@ -6518,6 +6626,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       const stopped = gatewayRunning && !running;
       gatewayRunning = !!running;
       if (port) gatewayPort = port;
+      if (typeof syncGatewayPortUI === 'function') syncGatewayPortUI(gatewayPort);
       if (stopped) {
         statusRevision++;
         clearGatewayEndpoints();
@@ -6570,9 +6679,29 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       ];
     }
 
+    let lastGatewayDiagToast = '';
+    let portConflictDismissedPort = 0;
     // 供 Android 原生层回调
-    window.__setGatewayState = function (running, port) {
-      if (!gatewayTogglePending) applyGatewayUI(running, port);
+    window.__setGatewayState = function (running, port, diagMsg) {
+      if (running) {
+        lastGatewayDiagToast = '';
+        portConflictDismissedPort = 0;
+        if (typeof closePortConflictModal === 'function') closePortConflictModal(false);
+      }
+      if (!gatewayTogglePending) {
+        applyGatewayUI(running, port);
+        if (!running && typeof readNativeGatewayDiagnostic === 'function' && typeof openPortConflictModal === 'function') {
+          const diag = readNativeGatewayDiagnostic();
+          const p = (diag && diag.port) || port || gatewayPort || 3425;
+          if (diag && diag.portConflict && portConflictDismissedPort !== p) {
+            openPortConflictModal(diag);
+          }
+        }
+        if (!running && typeof diagMsg === 'string' && diagMsg && diagMsg !== lastGatewayDiagToast && typeof showToast === 'function') {
+          lastGatewayDiagToast = diagMsg;
+          showToast(diagMsg);
+        }
+      }
     };
 
     // 通过自定义 scheme 通知 Android 原生层开/关网关
@@ -6603,6 +6732,155 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       loadAuthKey();
     }
 
+    function readNativeGatewayDiagnostic() {
+      try {
+        if (window.AllInNative && typeof window.AllInNative.gatewayStatusJson === 'function') {
+          const raw = window.AllInNative.gatewayStatusJson();
+          if (raw) return JSON.parse(raw);
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    function syncGatewayPortUI(port) {
+      const p = Number(port) || gatewayPort || 3425;
+      const badge = document.getElementById('insight-badge-port');
+      if (badge) {
+        badge.textContent = p === 3425 ? '默认 :3425' : '自定义 :' + p;
+      }
+      const inp = document.getElementById('gateway-port-input');
+      if (inp && document.activeElement !== inp) {
+        inp.value = String(p);
+      }
+      const resetBtn = document.getElementById('gateway-port-reset-btn');
+      if (resetBtn) {
+        resetBtn.disabled = (p === 3425);
+      }
+    }
+
+    function openPortConflictModal(diag) {
+      const modal = document.getElementById('port-conflict-modal');
+      if (!modal) return;
+      const conflictPort = (diag && diag.port) || gatewayPort || 3425;
+      const title = document.getElementById('port-conflict-title');
+      if (title) title.textContent = '端口 ' + conflictPort + ' 已被占用';
+      const detail = document.getElementById('port-conflict-detail');
+      if (detail) {
+        detail.textContent = (diag && diag.message)
+          ? diag.message
+          : ('端口 ' + conflictPort + ' 已被其他应用（如 Magpie 或旧版网关）占用。');
+      }
+      const retryBtn = document.getElementById('port-conflict-retry-btn');
+      if (retryBtn) retryBtn.textContent = '🔄 关闭占用程序后重试 ' + conflictPort;
+      const errEl = document.getElementById('port-conflict-error');
+      if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+      const inp = document.getElementById('port-conflict-input');
+      let suggested = conflictPort === 3425 ? 3426 : Math.min(65535, conflictPort + 1);
+      try {
+        if (window.AllInNative && typeof window.AllInNative.suggestFreePortJson === 'function') {
+          const info = JSON.parse(window.AllInNative.suggestFreePortJson() || '{}');
+          if (info && Number.isInteger(info.port) && info.port >= 1024 && info.port <= 65535) {
+            suggested = info.port;
+          }
+        }
+      } catch (_) {}
+      if (inp) inp.value = String(suggested);
+      modal.style.display = 'flex';
+    }
+
+    function closePortConflictModal(dismiss) {
+      const modal = document.getElementById('port-conflict-modal');
+      if (modal) modal.style.display = 'none';
+      if (dismiss) portConflictDismissedPort = gatewayPort || 3425;
+    }
+
+    function retryGatewayFromConflictModal() {
+      portConflictDismissedPort = 0;
+      closePortConflictModal(false);
+      if (!gatewayRunning) toggleGateway();
+    }
+
+    async function switchGatewayPort(rawPort, source) {
+      const p = Number(String(rawPort == null ? '' : rawPort).trim());
+      const showPortErr = (msg) => {
+        if (source === 'modal') {
+          const errEl = document.getElementById('port-conflict-error');
+          if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+        } else {
+          const stEl = document.getElementById('gateway-port-status');
+          if (stEl) stEl.textContent = msg;
+        }
+        if (typeof showToast === 'function') showToast('⚠️ ' + msg);
+      };
+      if (!Number.isInteger(p) || p < 1024 || p > 65535) {
+        showPortErr('请输入 1024–65535 之间的整数端口');
+        return;
+      }
+      if (!window.AllInNative || typeof window.AllInNative.switchGatewayPortJson !== 'function') {
+        showPortErr('仅在 Android App 内支持修改本机监听端口');
+        return;
+      }
+      let res = null;
+      try {
+        res = JSON.parse(window.AllInNative.switchGatewayPortJson(p) || '{}');
+      } catch (e) {
+        showPortErr('原生切换接口异常：' + e.message);
+        return;
+      }
+      if (!res || !res.ok) {
+        showPortErr((res && res.error) || ('无法切换到端口 ' + p));
+        return;
+      }
+      portConflictDismissedPort = 0;
+      closePortConflictModal(false);
+      gatewayPort = res.port || p;
+      syncGatewayPortUI(gatewayPort);
+      const stEl = document.getElementById('gateway-port-status');
+      if (stEl) stEl.textContent = '正在重启到 :' + gatewayPort + '…';
+      if (typeof showToast === 'function') showToast('🟢 正在切换网关至 :' + gatewayPort + '…');
+      gatewayTogglePending = true;
+      statsFailures = 0;
+      let alive = false;
+      for (let i = 0; i < 20 && !alive; i++) {
+        await new Promise(resolve => setTimeout(resolve, 400));
+        const diag = readNativeGatewayDiagnostic();
+        alive = !!(diag && diag.running && diag.port === p) && await checkGatewayAlive();
+        if (!alive && diag && diag.port === p && (diag.portConflict || diag.fgRestricted)) break;
+      }
+      gatewayTogglePending = false;
+      applyGatewayUI(alive, gatewayPort);
+      if (alive) {
+        lastGatewayDiagToast = '';
+        refreshGatewayPanel();
+        if (stEl) stEl.textContent = gatewayPort === 3425 ? '已恢复默认 :3425' : '已切换至 :' + gatewayPort + '，请更新客户端地址';
+        if (typeof showToast === 'function') {
+          showToast(gatewayPort === 3425
+            ? '🟢 网关已恢复默认端口 :3425'
+            : '🟢 网关已切换至 :' + gatewayPort + '，请同步更新 ETA / 客户端接入地址');
+        }
+      } else {
+        const diag = readNativeGatewayDiagnostic();
+        const msg = (diag && diag.message) || ('网关未能启动在端口 :' + gatewayPort);
+        if (stEl) stEl.textContent = msg;
+        if (typeof showToast === 'function') showToast(msg);
+        if (diag && diag.portConflict) openPortConflictModal(diag);
+      }
+    }
+
+    function applyCustomGatewayPort() {
+      const inp = document.getElementById('gateway-port-input');
+      return switchGatewayPort(inp ? inp.value : '', 'policy');
+    }
+
+    function resetDefaultGatewayPort() {
+      return switchGatewayPort(3425, 'policy');
+    }
+
+    function applyPortFromConflictModal() {
+      const inp = document.getElementById('port-conflict-input');
+      return switchGatewayPort(inp ? inp.value : '', 'modal');
+    }
+
     async function toggleGateway() {
       if (gatewayTogglePending) return;
       const next = !gatewayRunning;
@@ -6617,27 +6895,50 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       }
 
       gatewayTogglePending = true;
+      if (next) {
+        statsFailures = 0;
+        portConflictDismissedPort = 0;
+      }
       applyGatewayUI(next);
       showToast(next ? '🟢 正在启动网关 :' + gatewayPort : '⚪ 正在关闭网关...');
 
       let alive = !next;
-      for (let tries = 0; tries < 14 && alive !== next; tries++) {
+      let diag = null;
+      for (let tries = 0; tries < 24 && alive !== next; tries++) {
         await new Promise(resolve => setTimeout(resolve, 500));
         alive = await checkGatewayAlive();
+        if (next && !alive && tries >= 2) {
+          diag = readNativeGatewayDiagnostic();
+          if (diag && (diag.portConflict || diag.fgRestricted)) break;
+        }
       }
+      if (next && !alive) diag = readNativeGatewayDiagnostic() || diag;
       gatewayTogglePending = false;
+      if (alive) {
+        statsFailures = 0;
+        lastGatewayDiagToast = '';
+        portConflictDismissedPort = 0;
+        closePortConflictModal(false);
+      }
       applyGatewayUI(alive);
       if (alive) refreshGatewayPanel();
+      const failText = (diag && diag.message)
+        ? diag.message
+        : '⚠️ 网关启动超时或被系统限制，请检查通知/自启动权限后重试';
+      if (next && !alive && diag && diag.portConflict) {
+        openPortConflictModal(diag);
+      }
       showToast(alive
         ? (next ? '🟢 网关已开启，正在监听 :' + gatewayPort : '🟢 网关运行中')
-        : (next ? '⚪ 网关已关闭' : '⚪ 网关已关闭，端口已释放'));
+        : (next ? failText : '⚪ 网关已关闭，端口已释放'));
     }
 
     function nativeGatewayAvailable() {
-      // file://（本地兜底页）或 http://127.0.0.1:3425（同源面板）都算 App 内环境
+      // file://（本地兜底页）或 http://127.0.0.1:<gatewayPort>（同源面板）都算 App 内环境
       if (location.protocol === 'file:') return true;
       const h = location.hostname;
-      return (h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1') && location.port === '3425';
+      return (h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1')
+        && (location.port === '3425' || Number(location.port) === Number(gatewayPort));
     }
 
     function queryGatewayState() {
@@ -6923,7 +7224,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
 
     // Pre-login endpoint probes share the native gateway's network policy.
     const endpointProbePending = new Set();
-    const ENDPOINT_PROBE_PROVIDERS = new Set(['workbuddy','workbuddy-ai','raccoon','catpaw','deepseek_web','zcode','qoder_cn','cline','codex','antigravity','trae-cn','github-copilot','minimax-code','deepseek','siliconflow','openai','anthropic','openrouter','tencent','loomy']);
+    const ENDPOINT_PROBE_PROVIDERS = new Set(['workbuddy','workbuddy-ai','raccoon','catpaw','deepseek_web','zcode','qoder_cn','cline','codex','antigravity','trae-cn','doubao-work','github-copilot','minimax-code','deepseek','siliconflow','openai','anthropic','openrouter','tencent','loomy']);
     const endpointProbeState = new Map();
     const endpointProbeScope = '仅探测官方固定地址，不代表用户自定义 base、地区或动态项目的实际地址；不改变路由。';
     function hydrateEndpointProbe(provider) {
@@ -7496,7 +7797,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
 
     /** 供应商卡片的统一清单：两处 render 循环共用，避免新增供应商时漏改一处 */
     const PROVIDER_CARD_IDS = ['workbuddy', 'workbuddy-ai', 'raccoon', 'loomy', 'catpaw', 'deepseek_web',
-      'doubao', 'doubao-web',
+      'doubao', 'doubao-web', 'doubao-work',
       'zcode', 'qoder_cn', 'cline', 'codex', 'antigravity', 'trae-cn',
       'github-copilot', 'minimax-code'];
 
@@ -11882,9 +12183,13 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
             requestAnimationFrame(() => remeasureInsightSliders());
           }
           afterLens(() => {
-            try { refreshInsightData(true); } catch (e) {}
-            try { loadExposed(); } catch (e) {}
-            try { loadInsightAll(); } catch (e) {}
+            let p;
+            try { p = refreshInsightData(true); } catch (e) {}
+            Promise.resolve(p).finally(() => {
+              if (!insightVisible()) return;
+              try { loadExposed(); } catch (e) {}
+              try { loadInsightAll(); } catch (e) {}
+            });
           });
         }
         return loadConfig();
@@ -12008,7 +12313,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           if (!cfgResponse.ok) throw Error('configuration read failed');
           const cfg = await cfgResponse.json();
           if (!cfg || !Array.isArray(cfg.providers)) throw Error('invalid configuration');
-          const synced = new Set(['workbuddy','raccoon','zcode','qoder_cn','trae-cn','catpaw','codex','antigravity','github-copilot','minimax-code','cline']);
+          const synced = new Set(['workbuddy','raccoon','zcode','qoder_cn','trae-cn','doubao-work','catpaw','codex','antigravity','github-copilot','minimax-code','cline']);
           const credential = p => p && p.enabled !== false && String(p.status || '').toLowerCase() !== 'placeholder' && ((Array.isArray(p.accounts) && p.accounts.some(a => a && a.enabled !== false && ['token','access','refresh','jwt'].some(k => typeof a[k] === 'string' && a[k].trim()))) || (Array.isArray(p.keys) && p.keys.some(k => typeof k === 'string' ? !!k.trim() : k && k.enabled !== false && !k.off && typeof k.key === 'string' && k.key.trim())));
           const codexSubscription = p => Array.isArray(p.accounts) && p.accounts.some(a => a && a.enabled !== false && !a.off
             && String(a.status || '').toLowerCase() !== 'off' && String(a.authMode || 'chatgpt').toLowerCase() === 'chatgpt'
@@ -12621,7 +12926,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
         if (previousBase !== gatewayBaseUrl()) window.__etaSnippet = '';
         try { renderListenPlan(); renderCredentials(); syncEtaAddress(); } catch (e) {}
         statsFailures = 0;
-        applyGatewayUI(true);
+        applyGatewayUI(true, statusPort || undefined);
       } catch (e) {
         if (revision !== statusRevision || gatewayTogglePending) return;
         clearGatewayEndpoints();
@@ -13082,7 +13387,7 @@ async function removeCustomProvider(id) {
 }
 
     function providerCounts(p) {
-      const accountRequired = ['antigravity','qoder_cn','catpaw','github-copilot','minimax-code','trae-cn','deepseek_web','doubao','doubao-web','loomy'].includes(p.id);
+      const accountRequired = ['antigravity','qoder_cn','catpaw','github-copilot','minimax-code','trae-cn','doubao-work','deepseek_web','doubao','doubao-web','loomy'].includes(p.id);
       const keys = new Set((Array.isArray(p.keys) ? p.keys : []).map(k => typeof k === 'string' ? k.trim() : (k && typeof k === 'object' && typeof k.key === 'string' ? k.key.trim() : '')).filter(Boolean));
       const accounts = (Array.isArray(p.accounts) ? p.accounts : []).filter(a => a && typeof a === 'object' && !Array.isArray(a) && ['token','access','accessToken','refresh','refreshToken','jwt','apiKey'].some(k => typeof a[k] === 'string' && a[k].trim()));
       // Saved disabled accounts remain manageable; expired login mirrors alone are not accounts.
@@ -13220,6 +13525,7 @@ async function removeCustomProvider(id) {
         const node = document.getElementById(id);
         return !!(node && !node.hidden && node.style.display && node.style.display !== 'none');
       };
+      if (visible('port-conflict-modal')) { closePortConflictModal(true); return true; }
       if (visible('dup-account-modal')) { closeDupModal(); return true; }
       if (visible('inapp-login-modal')) { closeInAppLogin(); return true; }
       const routeSheet = document.getElementById('route-picker-backdrop');
@@ -13354,7 +13660,7 @@ async function removeCustomProvider(id) {
     }
 
     // A home refresh only reads billing; provider details can separately refresh their model catalog.
-    const homeQuotaProviders = new Set(['trae-cn','workbuddy','workbuddy-ai','raccoon','loomy',
+    const homeQuotaProviders = new Set(['trae-cn','doubao-work','workbuddy','workbuddy-ai','raccoon','loomy',
       'qoder_cn','catpaw','codex','cline','github-copilot','minimax-code','zcode']);
     const homeQuotaFormat = new Intl.NumberFormat('zh-CN', {maximumFractionDigits:2});
     const homeQuotaCache = new Map();
@@ -13737,38 +14043,67 @@ async function removeCustomProvider(id) {
       return {accounts, models:data.models, observedAt:now, stale:false};
     }
     const billingPending = new Map();
+    const billingCatalogPending = new Map();
+    const billingCatalogAfterQuota = new Set(['workbuddy', 'workbuddy-ai']);
     const billingRequests = Object.create(null);
     async function refreshProviderBilling(id) {
-      if (billingPending.get(id) === billingRequests[id] && billingPending.has(id)) return;
+      if ((billingPending.get(id) === billingRequests[id] && billingPending.has(id))
+          || (billingCatalogPending.get(id) === billingRequests[id] && billingCatalogPending.has(id))) return;
       const request = billingRequests[id] = (billingRequests[id] || 0) + 1;
       billingPending.set(id, request);
+      billingCatalogPending.delete(id);
       updateBillingPanel(id);
       const previous = providerBillingCache[id];
+      const deferCatalog = billingCatalogAfterQuota.has(id);
+      let quotaSucceeded = false;
       try {
-        if (['qoder_cn','workbuddy','workbuddy-ai','raccoon','trae-cn','catpaw','antigravity'].includes(id)) {
+        if (!deferCatalog && ['qoder_cn','workbuddy','workbuddy-ai','raccoon','trae-cn','doubao-work','catpaw','antigravity'].includes(id)) {
           try {
           const sync = await fetch(API_BASE + '/api/auth/' + encodeURIComponent(id) + '/sync-models', id === 'trae-cn' ? {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'} : undefined);
           const catalog = await sync.json();
           const knownCatPawAuthFailure = id === 'catpaw' && sync.status === 401;
-          if ((!sync.ok || catalog.ok !== true) && !knownCatPawAuthFailure) { if (id !== 'workbuddy' && id !== 'workbuddy-ai') throw new Error('catalog refresh failed'); }
+          if ((!sync.ok || catalog.ok !== true) && !knownCatPawAuthFailure) { throw new Error('catalog refresh failed'); }
           if (sync.ok && catalog.ok === true) await loadConfig();
-          } catch (catalogError) { if (id !== 'workbuddy' && id !== 'workbuddy-ai') throw catalogError; }
+          } catch (catalogError) { throw catalogError; }
         }
         const r = await fetch(API_BASE + '/api/providers/billing?provider=' + encodeURIComponent(id));
         const data = await r.json();
         if (!r.ok || data.provider !== id) throw new Error('invalid response');
         if (billingRequests[id] !== request) return;
         providerBillingCache[id] = billingSnapshot(previous, data, Date.now());
+        quotaSucceeded = true;
       } catch (_) {
         if (billingRequests[id] !== request) return;
         providerBillingCache[id] = billingSnapshot(previous, null, Date.now());
       } finally {
         if (billingPending.get(id) === request) {
           billingPending.delete(id);
+          if (deferCatalog && quotaSucceeded && billingRequests[id] === request) {
+            billingCatalogPending.set(id, request);
+          }
           updateBillingPanel(id);
         }
       }
       renderAllModelsTags();
+      if (deferCatalog && quotaSucceeded && billingRequests[id] === request) {
+        try {
+          const sync = await fetch(API_BASE + '/api/auth/' + encodeURIComponent(id) + '/sync-models');
+          const catalog = await sync.json();
+          if (billingRequests[id] === request && sync.ok && catalog && catalog.ok === true) {
+            await loadConfig();
+            if (billingRequests[id] === request && providerBillingCache[id]) {
+              providerBillingCache[id] = {...providerBillingCache[id], models: {}};
+            }
+          }
+        } catch (_) { /* 目录刷新失败不覆盖已展示的余额 */ }
+        finally {
+          if (billingCatalogPending.get(id) === request) {
+            billingCatalogPending.delete(id);
+            updateBillingPanel(id);
+          }
+          renderAllModelsTags();
+        }
+      }
     }
     function updateBillingPanel(id) {
       if (providerView !== 'detail' || providerDetail !== id) return;
@@ -13781,8 +14116,9 @@ async function removeCustomProvider(id) {
     }
     function renderProviderBilling(parent, id) {
       const pending = billingPending.has(id);
-      const button = document.createElement('button'); button.className = 'btn btn-outline'; button.textContent = pending ? '正在刷新额度…' : '刷新倍率与额度';
-      button.disabled = pending;
+      const catalogPending = billingCatalogPending.has(id);
+      const button = document.createElement('button'); button.className = 'btn btn-outline'; button.textContent = pending ? '正在刷新额度…' : catalogPending ? '正在刷新倍率…' : '刷新倍率与额度';
+      button.disabled = pending || catalogPending;
       button.setAttribute?.('data-billing-refresh', '');
       button.onclick = () => refreshProviderBilling(id); parent.appendChild(button);
       const box = document.createElement('div'); parent.appendChild(box);
@@ -17078,10 +17414,26 @@ async function removeCustomProvider(id) {
             });
             return;
           }
-          loadStats();
-          loadConfig();
+          if (!pollDashboard._statsBusy) {
+            pollDashboard._statsBusy = true;
+            Promise.resolve(loadStats()).finally(() => { pollDashboard._statsBusy = false; });
+          }
+          if (!pollDashboard._configBusy) {
+            pollDashboard._configBusy = true;
+            Promise.resolve(loadConfig()).finally(() => { pollDashboard._configBusy = false; });
+          }
           if (!authKeyKnown) loadAuthKey();
-          if (insightVisible()) refreshInsightData();
+          if (insightVisible()) {
+            const nowMs = Date.now();
+            const reqText = document.getElementById('stat-total-req')?.innerText || '';
+            const reqChanged = pollDashboard._lastInsightReq !== undefined && reqText !== pollDashboard._lastInsightReq;
+            const overdue = !pollDashboard._lastInsightPollAt || (nowMs - pollDashboard._lastInsightPollAt >= 15000);
+            if (reqChanged || overdue) {
+              pollDashboard._lastInsightPollAt = nowMs;
+              pollDashboard._lastInsightReq = reqText;
+              refreshInsightData();
+            }
+          }
           if (gatewayAccessVisible()) refreshGatewayAccess(false);
         } finally { setTimeout(pollDashboard, dashboardPollDelay()); }
       }
@@ -17860,7 +18212,7 @@ async function removeCustomProvider(id) {
       'openrouter': 'openrouter.svg', 'qoder_cn': 'qoder_cn.svg',
       'raccoon': 'raccoon.svg', 'runable': 'runable.svg',
       'siliconflow': 'siliconflow.svg', 'tencent': 'tencent.svg',
-      'trae-cn': 'trae-cn.svg', 'wenxin_web': 'wenxin_web.svg',
+      'trae-cn': 'trae-cn.svg', 'doubao-work': 'doubao-work.png', 'wenxin_web': 'wenxin_web.svg',
       'workbuddy-ai': 'workbuddy-ai.svg', 'workbuddy': 'workbuddy.svg',
       'zcode': 'zcode.png',
       'catpaw': 'catpaw.png', 'tabbit': 'tabbit.png',
@@ -17892,6 +18244,7 @@ async function removeCustomProvider(id) {
       { id: 'workbuddy', name: 'WorkBuddy (腾讯 CodeBuddy)', icon: '🤖', badge: '17个模型已实测', testModel: 'workbuddy/hy3', desc: '支持手机短信验证码与微信一键登录，已实测支持 17 个官方云端模型！' },
       { id: 'deepseek_web', name: 'DeepSeek (网页模式)', icon: '🐳', badge: '文本 + 工具桥', testModel: 'deepseek_web/deepseek-chat', desc: '网页模式支持文本和社区提示词工具桥，不支持图片和文件。deepseek-chat / deepseek-reasoner 分别对应网页 default / expert 模式，不代表底层模型名称。' },
       { id: 'trae-cn', name: 'Trae CN (字节 AI IDE)', icon: '⚡', badge: '已接入', testModel: '', desc: '系统浏览器登录，支持模型同步与手动签到。' },
+      { id: 'doubao-work', name: '豆包工作 (字节办公模式)', icon: '🫘', badge: '9+ 办公模型', testModel: 'doubao-work/deepseek-v4-1-flash', desc: '豆包电脑版办公模式，支持内置网页登录或粘贴 Cookie、动态倍率与工具/图片调用。' },
       { id: 'catpaw', name: 'CatPaw (美团爪子 AI)', icon: '🐾', badge: '美团代码模型', testModel: 'catpaw/longcat-2.0', desc: '美团内部开发者模型，手机验证码登录后自动登记凭据。' },
       { id: 'wenxin_web', name: '百度文心一言 (免Key池)', icon: '🐻', badge: 'ERNIE 4.0 Turbo', testModel: 'wenxin_web/ernie-4.0-turbo', desc: '支持百度统一账号与手机短信登录，一键吸纳进池。' },
       { id: 'raccoon', name: '商汤小浣熊', icon: '🦝', badge: '商汤编程大模型', testModel: 'raccoon/raccoon-code', desc: '商汤科技代码助手，支持手机验证码登录入池。' },
@@ -18073,7 +18426,7 @@ async function removeCustomProvider(id) {
       c.innerHTML = '';
       if (!appConfig || !Array.isArray(appConfig.providers)) return;
 
-      const subscriptions = ['workbuddy','workbuddy-ai','raccoon','loomy','zcode','cline','codex','github-copilot','minimax-code','antigravity','qoder_cn','catpaw','deepseek-web','deepseek_web','trae-cn'];
+      const subscriptions = ['workbuddy','workbuddy-ai','raccoon','loomy','zcode','cline','codex','github-copilot','minimax-code','antigravity','qoder_cn','catpaw','deepseek-web','deepseek_web','trae-cn','doubao-work'];
       const rows = appConfig.providers
         .map((p, idx) => [p, idx])
         .filter(([p]) => p && p.type !== 'custom-api' && !subscriptions.includes(String(p.id || '').toLowerCase()) && ['openai','anthropic','responses'].includes(String(p.protocol || 'openai').toLowerCase()) && !(Array.isArray(p.accounts) && p.accounts.length) && !/subscription|gift/i.test(String(p.type || '')) && String(p.status || '').toLowerCase() !== 'placeholder');
@@ -18256,6 +18609,31 @@ async function removeCustomProvider(id) {
       }
     }
 
+    async function promptPasteDoubaoCookie() {
+      const raw = prompt('请粘贴豆包官网（www.doubao.com）完整 Cookie 字符串（须包含 sessionid 或 sessionid_ss）：');
+      if (!raw || !raw.trim()) return;
+      showToast('正在向豆包官网校验 Cookie 并同步模型…');
+      try {
+        const res = await fetch(API_BASE + '/api/auth/doubao-work/add', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: 'doubao-work', cookie: raw.trim() })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          const msg = (data && data.error && (data.error.message || data.error)) || ('HTTP ' + res.status);
+          showToast('豆包工作入池失败：' + msg);
+          return;
+        }
+        await loadConfig();
+        renderAllModelsTags();
+        if (typeof refreshProviderBilling === 'function') refreshProviderBilling('doubao-work');
+        showToast('豆包工作账号已入池：' + (data.name || '豆包工作账号') + (data.modelsCount ? '（已同步 ' + data.modelsCount + ' 个模型）' : ''));
+      } catch (e) {
+        showToast('豆包工作入池异常：' + errText(e, '请检查网关状态'));
+      }
+    }
+
     function submitManualToken(providerId) {
       const input = document.getElementById('token-input-' + providerId);
       let raw = input ? input.value.trim() : '';
@@ -18294,6 +18672,8 @@ async function removeCustomProvider(id) {
         doubao: '豆包工作模式',
         'doubao-web': '豆包网页版',
         trae: '字节 Trae',
+        'trae-cn': 'Trae CN',
+        'doubao-work': '豆包工作',
         wenxin_web: '百度文心',
         dangbei: '当贝 AI',
         meoo: '秒悟 Meoo',
@@ -18456,7 +18836,7 @@ async function removeCustomProvider(id) {
       if (typeof retry === 'function') retry();
     }
 
-    const ACCOUNT_FILE_PROVIDERS = new Set(['zcode','doubao','doubao-web','workbuddy','workbuddy-ai','trae-cn','catpaw','deepseek_web','raccoon','loomy','deepseek','siliconflow','openai','anthropic','openrouter','tencent','qoder_cn','cline','codex','antigravity','github-copilot','minimax-code']);
+    const ACCOUNT_FILE_PROVIDERS = new Set(['zcode','doubao','doubao-web','doubao-work','workbuddy','workbuddy-ai','trae-cn','catpaw','deepseek_web','raccoon','loomy','deepseek','siliconflow','openai','anthropic','openrouter','tencent','qoder_cn','cline','codex','antigravity','github-copilot','minimax-code']);
     function openAccountFileTransfer(providerId, action) {
       if (!ACCOUNT_FILE_PROVIDERS.has(providerId) || !['import','export'].includes(action)) {
         showToast('此供应商尚不支持账号文件迁移'); return false;
@@ -19173,6 +19553,36 @@ async function removeCustomProvider(id) {
     </div>
     <div style="flex:1; position:relative; overflow:hidden;">
       <iframe id="inapp-login-frame" src="about:blank" style="width:100%; height:100%; border:none; background:#fff;"></iframe>
+    </div>
+  </div>
+
+  <!-- 端口占用冲突兜底弹窗 -->
+  <div id="port-conflict-modal" role="dialog" aria-modal="true" aria-labelledby="port-conflict-title" onclick="if (event.target === this) closePortConflictModal(true);" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.65); z-index:99999; align-items:center; justify-content:center; padding:16px;">
+    <div style="width:100%; max-width:420px; overflow:hidden;">
+      <div style="padding:18px 20px 8px; display:flex; align-items:center; gap:10px;">
+        <span style="font-size:1.25rem;" aria-hidden="true">🔌</span>
+        <b id="port-conflict-title" style="font-size:1.02rem; color:var(--text);">端口 3425 已被占用</b>
+      </div>
+      <div style="padding:4px 20px 14px; font-size:0.82rem; color:var(--text-muted); line-height:1.65;">
+        <div id="port-conflict-detail" style="color:var(--text); margin-bottom:10px;"></div>
+        <div style="padding:10px 12px; border-radius:14px; background:var(--fill-3); margin-bottom:10px;">
+          <div style="font-weight:600; color:var(--text); margin-bottom:6px;">方式一（推荐）：释放原端口</div>
+          <div>关闭或卸载占用该端口的应用（常见：Magpie 或旧版网关），然后点下方重试。</div>
+          <button type="button" id="port-conflict-retry-btn" class="btn" style="width:100%; justify-content:center; margin-top:8px; min-height:38px;" onclick="retryGatewayFromConflictModal()">🔄 关闭占用程序后重试 3425</button>
+        </div>
+        <div style="padding:10px 12px; border-radius:14px; background:var(--fill-3);">
+          <div style="font-weight:600; color:var(--text); margin-bottom:6px;">方式二（兜底共存）：切换备用端口</div>
+          <div style="margin-bottom:8px;">如需与占用程序同时运行，可切换到空闲端口（切完后需在 ETA / 客户端同步更新端口）：</div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <input type="number" id="port-conflict-input" min="1024" max="65535" step="1" value="3426" style="flex:1; min-width:0;">
+            <button type="button" class="btn btn-primary" style="flex:0 0 auto; min-height:40px; padding:0 14px !important;" onclick="applyPortFromConflictModal()">⚡ 切换并启动</button>
+          </div>
+          <div id="port-conflict-error" hidden style="margin-top:8px; font-size:0.78rem; color:#ef4444;"></div>
+        </div>
+      </div>
+      <div style="display:flex; justify-content:flex-end; padding:0 20px 16px;">
+        <button type="button" class="btn" style="min-height:34px; padding:0 16px !important; font-size:0.8rem;" onclick="closePortConflictModal(true)">稍后处理</button>
+      </div>
     </div>
   </div>
 

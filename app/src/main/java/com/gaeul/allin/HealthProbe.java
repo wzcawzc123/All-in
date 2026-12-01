@@ -11,7 +11,7 @@ final class HealthProbe {
         final boolean ok; final int code; final String error;
         Result(boolean ok, int code, String error) { this.ok = ok; this.code = code; this.error = error; }
     }
-    static Result probe(String expectedInstance) { return probe(3425, expectedInstance); }
+    static Result probe(String expectedInstance) { return probe(GatewayPort.current(), expectedInstance); }
     static Result probe(int port, String expectedInstance) {
         HttpURLConnection c = null;
         int code = 0;

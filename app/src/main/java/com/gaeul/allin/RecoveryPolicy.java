@@ -19,4 +19,5 @@ final class RecoveryPolicy {
         return delay;
     }
     void startSucceeded() { startFailures = 0; nextStart = 0; }
+    void resetStartBackoff() { startFailures = 0; nextStart = 0; }
 }

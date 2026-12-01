@@ -33,15 +33,7 @@ public class MainActivity extends Activity {
     private int statusBarInsetPx;
     private int navBarInsetPx;
     private final BridgeStreamOwner bridgeStreams = new BridgeStreamOwner();
-    private final java.util.concurrent.ThreadPoolExecutor bridgeExecutor = new java.util.concurrent.ThreadPoolExecutor(
-            0, 16, 30L, java.util.concurrent.TimeUnit.SECONDS,
-            new java.util.concurrent.SynchronousQueue<Runnable>(),
-            r -> {
-                Thread t = new Thread(r, "AllIn-BridgeRequest");
-                t.setDaemon(true);
-                return t;
-            },
-            new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
+    private final BridgeRequestExecutor bridgeExecutor = new BridgeRequestExecutor();
     private BridgeRequestRegistry bridgeRegistry;
     private volatile long bridgePageGeneration;
     private volatile boolean bridgeDestroyed;
@@ -71,6 +63,7 @@ public class MainActivity extends Activity {
     private AccountTransferController accountTransferController;
     /** 当前 WebView 正在显示的页面地址；原生桥只认面板自己的页面 */
     private volatile String currentPageUrl = "";
+    private final Runnable gatewayStateListener = this::pushGatewayStateToWeb;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -82,6 +75,7 @@ public class MainActivity extends Activity {
             accountTransfer().restoreExport(retained instanceof AccountTransferController.PendingExport
                     ? (AccountTransferController.PendingExport)retained:null,exportName);
         applySystemBarsInternal(isSystemDark());
+        GatewayPort.init(this);
         AppUpdateManager.schedule(this);
 
         // 按用户上次的开关选择决定是否自动启动网关（默认开启）
@@ -670,7 +664,7 @@ public class MainActivity extends Activity {
             String key=GatewayManagementCredential.get();
             String ip=GatewayServer.getLocalIpAddress();
             if (key.isEmpty() || ip==null || ip.isEmpty() || "127.0.0.1".equals(ip)) return false;
-            return copyTextInternal("http://"+ip+":3425/#manage="+key, true);
+            return copyTextInternal("http://"+ip+":"+GatewayPort.current(MainActivity.this)+"/#manage="+key, true);
         }
 
         /** 把文本放进剪贴板（面板「一键导入 ETA」用；WebView 里 navigator.clipboard 不稳） */
@@ -697,6 +691,73 @@ public class MainActivity extends Activity {
                 Log.w("Magpie", "copyText failed: " + t.getMessage());
                 return false;
             }
+        }
+
+        /** 网关原生启动诊断状态（纯内存只读，不含任何凭据） */
+        @android.webkit.JavascriptInterface
+        public String gatewayStatusJson() {
+            if (!bridgeAllowed()) return "{}";
+            return GatewayService.startupDiagnostic(MainActivity.this).toString();
+        }
+
+        /** 探测本机可用的备用端口（供端口冲突弹窗预填，不含任何凭据） */
+        @android.webkit.JavascriptInterface
+        public String suggestFreePortJson() {
+            if (!bridgeAllowed()) return "{}";
+            int currentPort = GatewayPort.current(MainActivity.this);
+            int start = currentPort == GatewayPort.DEFAULT_PORT ? GatewayPort.DEFAULT_PORT + 1 : currentPort + 1;
+            int suggested = GatewayPort.suggestAvailablePort(start);
+            com.gaeul.allin.json.JSONObject out = new com.gaeul.allin.json.JSONObject();
+            try {
+                out.put("port", suggested);
+                out.put("currentPort", currentPort);
+                out.put("defaultPort", GatewayPort.DEFAULT_PORT);
+            } catch (Throwable ignored) { }
+            return out.toString();
+        }
+
+        /**
+         * 显式切换本机监听端口并热重启网关服务。
+         * 先校验范围（1024–65535）并做双层空闲探测（含 127.0.0.1 回环防 SO_REUSEADDR 劫持），
+         * 确认空闲后写入设备本地 SharedPreferences 并触发 GatewayService 原子切端口。
+         */
+        @android.webkit.JavascriptInterface
+        public String switchGatewayPortJson(final int requestedPort) {
+            com.gaeul.allin.json.JSONObject out = new com.gaeul.allin.json.JSONObject();
+            if (!bridgeAllowed()) {
+                try { out.put("ok", false).put("error", "bridge blocked"); } catch (Throwable ignored) { }
+                return out.toString();
+            }
+            if (!GatewayPort.isValid(requestedPort)) {
+                try {
+                    out.put("ok", false).put("error", "端口必须在 " + GatewayPort.MIN_PORT + "–" + GatewayPort.MAX_PORT + " 之间");
+                } catch (Throwable ignored) { }
+                return out.toString();
+            }
+            int currentPort = GatewayPort.current(MainActivity.this);
+            boolean alreadyRunningHere = requestedPort == currentPort && GatewayService.isRunning();
+            if (!alreadyRunningHere && !GatewayPort.isPortAvailable(requestedPort)) {
+                try {
+                    out.put("ok", false).put("error", "端口 " + requestedPort + " 已被其他程序占用，请换一个端口");
+                } catch (Throwable ignored) { }
+                return out.toString();
+            }
+            try {
+                GatewayPort.save(MainActivity.this, requestedPort);
+                setGatewayEnabledPref(true);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) startGatewayService();
+                });
+                out.put("ok", true);
+                out.put("port", requestedPort);
+                out.put("defaultPort", GatewayPort.DEFAULT_PORT);
+                out.put("unchanged", alreadyRunningHere);
+            } catch (Throwable t) {
+                try {
+                    out.put("ok", false).put("error", "切换端口失败: " + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+                } catch (Throwable ignored) { }
+            }
+            return out.toString();
         }
 
         @android.webkit.JavascriptInterface
@@ -870,9 +931,13 @@ public class MainActivity extends Activity {
             // 提交线程池前先登记可取消的 Call，消除「前端立即 cancelRequest 早于工作线程启动」的竞态窗口
             if (!registerBridgeCall(reqId, call, pageGeneration)) return;
             try {
-                bridgeExecutor.execute(new Runnable() {
+                bridgeExecutor.execute(pathAndQuery, new Runnable() {
                     @Override
                     public void run() {
+                        if (call.cancelled()) {
+                            bridgeRegistry().release(reqId, call);
+                            return;
+                        }
                         String result;
                         try {
                             result = doRequestWithCall(method, pathAndQuery, body, call);
@@ -958,7 +1023,7 @@ public class MainActivity extends Activity {
                 boolean up = false;
                 try {
                     java.net.Socket s = new java.net.Socket();
-                    s.connect(new java.net.InetSocketAddress("127.0.0.1", 3425), 400);
+                    s.connect(new java.net.InetSocketAddress("127.0.0.1", GatewayPort.current(MainActivity.this)), 400);
                     s.close();
                     up = true;
                 } catch (Throwable ignored) {
@@ -1053,9 +1118,14 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (isGatewayEnabledPref()) {
-            GatewayService.requestHealthCheck(this, "resume");
-            GatewayService.refreshKeepAlive(this);
+            if (!GatewayService.isForegroundStarted() || !GatewayService.lastStartError().isEmpty()) {
+                startGatewayService();
+            } else {
+                GatewayService.requestHealthCheck(this, "resume");
+                GatewayService.refreshKeepAlive(this);
+            }
         }
+        GatewayService.setStateListener(gatewayStateListener);
         final WebView view = webView;
         if (view != null) {
             postPanelRefresh(view, () -> {
@@ -1102,7 +1172,10 @@ public class MainActivity extends Activity {
 
     public boolean startGatewayService() {
         try {
+            GatewayService.clearStartErrors();
+            GatewayService.markStartRequested();
             Intent serviceIntent = new Intent(this, GatewayService.class);
+            serviceIntent.putExtra(GatewayService.EXTRA_MANUAL_START, true);
             if (Build.VERSION.SDK_INT >= 26) {
                 try {
                     Method m = Context.class.getMethod("startForegroundService", Intent.class);
@@ -1116,6 +1189,7 @@ public class MainActivity extends Activity {
             Log.i("Magpie", "Gateway service start requested");
             return true;
         } catch (Exception e) {
+            GatewayService.recordStartFailure(e);
             Log.e("Magpie", "Start service error: " + e.getMessage());
             return false;
         }
@@ -1133,14 +1207,24 @@ public class MainActivity extends Activity {
         }
     }
 
-    // 把真实运行状态推送给前端
+    // 把真实运行状态推送给前端（启动过渡期不误推 false，避免冷启动瞬间显示“网关已关闭”）
     private void pushGatewayStateToWeb() {
         final WebView view = webView;
         if (view == null || bridgeDestroyed) return;
         final boolean running = GatewayService.isRunning();
+        if (!running && GatewayService.isStartupInProgress(this)) return;
+        String diagMsg = "";
+        if (!running && isGatewayEnabledPref()) {
+            com.gaeul.allin.json.JSONObject diag = GatewayService.startupDiagnostic(this);
+            if (diag.optBoolean("portConflict", false) || diag.optBoolean("fgRestricted", false)
+                    || !diag.optString("error", "").isEmpty()) {
+                diagMsg = diag.optString("message", "");
+            }
+        }
+        final int activePort = GatewayPort.current(this);
         final String js = "(function(){"
                 + "if(typeof window.__setGatewayState==='function'){"
-                + "window.__setGatewayState(" + running + "," + GATEWAY_PORT + ");"
+                + "window.__setGatewayState(" + running + "," + activePort + "," + com.gaeul.allin.json.JSONObject.quote(diagMsg) + ");"
                 + "}})();";
         view.post(new Runnable() {
             @Override
@@ -1225,6 +1309,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         bridgeDestroyed = true;
+        GatewayService.clearStateListener(gatewayStateListener);
         panelRefreshHandler.removeCallbacksAndMessages(null);
         bridgeStreams.close();
         cancelBridgeCalls();

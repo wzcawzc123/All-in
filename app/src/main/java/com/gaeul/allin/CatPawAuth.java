@@ -536,6 +536,7 @@ public final class CatPawAuth {
         } catch (Exception invalid) { throw new Failure(502, null, true); }
         StringBuilder text = new StringBuilder();
         StringBuilder reasoning = new StringBuilder();
+        JSONObject usage = null;
         boolean contentSeen = false;
         boolean visibleText = false;
         boolean done = false;
@@ -556,6 +557,8 @@ public final class CatPawAuth {
                 new BoundedStrictJson(data).run();
                 frame = new JSONObject(data);
             } catch (Exception invalid) { malformed = true; continue; }
+            JSONObject reported=CatPawUsage.fromFrame(frame);
+            if(reported!=null)usage=reported;
             JSONObject err = frame.optJSONObject("error");
             if (frame.has("error") && frame.opt("error") != JSONObject.NULL) {
                 Integer code = err != null && err.opt("code") instanceof Number ? err.optInt("code") : null;
@@ -597,6 +600,7 @@ public final class CatPawAuth {
         out.put("text", text.toString());
         out.put("reasoning", reasoning.toString());
         out.put("turnComplete", done && !malformed);
+        if(done && !malformed && usage!=null)out.put("usage",usage);
         return out;
     }
 

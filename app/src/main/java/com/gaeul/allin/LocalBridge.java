@@ -9,8 +9,18 @@ import java.util.concurrent.TimeUnit;
 final class LocalBridge {
     static final String HOST="127.0.0.1";
     static final int PORT=3425;
+    static int port(){return GatewayPort.current();}
     static final int MAX_RESPONSE_BYTES=BoundedResponse.MAX_BYTES;
     private LocalBridge(){}
+
+    static final class Endpoint {
+        final int port;
+        final BridgeSocketIdentity identity;
+        Endpoint(int port, BridgeSocketIdentity identity) { this.port = port; this.identity = identity; }
+    }
+
+    private static volatile Endpoint testEndpoint;
+    static void useEndpointForTests(Endpoint endpoint) { testEndpoint = endpoint; }
 
     /** A call owns its socket before connect, so cancellation also covers startup races. */
     static final class Call implements Closeable {
@@ -30,7 +40,7 @@ final class LocalBridge {
         void cancel(){cancelled=true;close();}
         @Override public void close(){Socket active;synchronized(this){closed=true;active=socket;socket=null;}closeQuietly(active);}
     }
-    static boolean isGatewayUp(){try(Socket s=new Socket()){s.connect(new InetSocketAddress(HOST,PORT),400);return true;}catch(Exception e){return false;}}
+    static boolean isGatewayUp(){try(Socket s=new Socket()){s.connect(new InetSocketAddress(HOST,port()),400);return true;}catch(Exception e){return false;}}
     static String get(String pathAndQuery){return request("GET",pathAndQuery,null,15000);}
     static String post(String pathAndQuery,String jsonBody){return request("POST",pathAndQuery,jsonBody,20000);}
 
@@ -80,9 +90,16 @@ final class LocalBridge {
     }
     private static Socket send(BridgeRequestValidator.Request request,String body,boolean stream,Call call)throws IOException {
         byte[] payload=body==null?new byte[0]:body.getBytes("UTF-8");
-        Socket socket=new Socket();call.attach(socket);socket.connect(new InetSocketAddress(HOST,PORT),Math.min(4000,call.remaining()));socket.setSoTimeout(call.remaining());
+        Endpoint endpoint = testEndpoint;
+        if (endpoint == null) endpoint = GatewayService.bridgeEndpoint();
+        if (endpoint == null) throw new IOException("Gateway bridge is unavailable");
+        int activePort = endpoint.port;
+        Socket socket = BridgeSocketIdentity.newSocket();
+        call.attach(socket);
+        endpoint.identity.connect(socket, activePort, call.remaining());
+        socket.setSoTimeout(call.remaining());
         StringBuilder head=new StringBuilder(request.method).append(' ').append(request.pathAndQuery).append(" HTTP/1.1\r\n")
-                .append("Host: ").append(HOST).append(':').append(PORT).append("\r\nOrigin: null\r\nConnection: close\r\nX-All-In-Bridge: 1\r\nAccept-Encoding: identity\r\n");
+                .append("Host: ").append(HOST).append(':').append(activePort).append("\r\nOrigin: null\r\nConnection: close\r\nX-All-In-Bridge: 1\r\nAccept-Encoding: identity\r\n");
         if(stream)head.append("Accept: text/event-stream\r\n");
         String management=GatewayManagementCredential.get();if(!management.isEmpty())head.append("X-All-In-Management: ").append(management).append("\r\n");
         String key=GatewayAuthKeyHolder.get();if(key!=null&&!key.isEmpty())head.append("Authorization: Bearer ").append(key).append("\r\n");

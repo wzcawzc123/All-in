@@ -15,7 +15,7 @@ final class AccountTransferCodec {
     static final String FORMAT = "all-in-accounts";
     static final int VERSION = 1, MAX_BYTES = 4 * 1024 * 1024, MAX_ENTRIES = 1024;
     static final List<String> PROVIDERS = Collections.unmodifiableList(Arrays.asList(
-            "zcode", "workbuddy", "workbuddy-ai", "trae-cn", "catpaw", "deepseek_web", "raccoon", "loomy",
+            "zcode", "workbuddy", "workbuddy-ai", "trae-cn", "doubao-work", "catpaw", "deepseek_web", "raccoon", "loomy",
             "deepseek", "siliconflow", "openai", "anthropic", "openrouter", "tencent", "qoder_cn", "cline",
             "codex", "antigravity", "github-copilot", "minimax-code"));
     private static final Set<String> KEY_PROVIDERS = new HashSet<>(Arrays.asList(
@@ -34,7 +34,7 @@ final class AccountTransferCodec {
         String label() {
             String name=value.optString("label", value.optString("name", ""));
             if(name.isEmpty()) name="账号 " + (index+1);
-            for(String k : new String[]{"token","access","access_token","accessToken","refresh","refresh_token","refreshToken","jwt","idToken","id_token","key","apiKey","api_key","deviceToken","deviceRefresh","devicePrivateKey"}) {
+            for(String k : new String[]{"token","access","access_token","accessToken","refresh","refresh_token","refreshToken","jwt","idToken","id_token","key","apiKey","api_key","deviceToken","deviceRefresh","devicePrivateKey","cookie"}) {
                 String secret=value.optString(k, ""); if(!secret.isEmpty()) name=name.replace(secret,"[隐藏凭据]");
             }
             if(name.contains("allin-secret-ref:") || name.matches(".*eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\..*")) name="账号 " + (index+1);
@@ -100,6 +100,7 @@ final class AccountTransferCodec {
         switch(p) {
             case "qoder":case "qoder-cn":return "qoder_cn";
             case "trae":case "trae_cn":return "trae-cn";
+            case "doubao":case "doubao_work":case "magpie-doubao-work":return "doubao-work";
             case "copilot":case "github_copilot":return "github-copilot";
             case "minimax":case "minimax_code":return "minimax-code";
             case "deepseek-web":return "deepseek_web";
@@ -211,7 +212,7 @@ final class AccountTransferCodec {
         e.provider=p;e.problem="";normalize(e);e.warning="用户指定供应商；登录有效性尚未验证";
     }
     private static boolean hasCredential(JSONObject a) {
-        for(String k:new String[]{"token","access","accessToken","access_token","refresh","refreshToken","refresh_token","jwt","key","apiKey","api_key","OPENAI_API_KEY","deviceToken"})
+        for(String k:new String[]{"token","access","accessToken","access_token","refresh","refreshToken","refresh_token","jwt","key","apiKey","api_key","OPENAI_API_KEY","deviceToken","cookie"})
             if(a.opt(k) instanceof String && !a.optString(k).trim().isEmpty())return true;
         return false;
     }
@@ -267,7 +268,7 @@ final class AccountTransferCodec {
             if("Bearer".equalsIgnoreCase(a.optString("tokenType")))a.put("tokenType","Bearer");
             if(a.has("enabled")&&!(a.opt("enabled") instanceof Boolean))throw invalid("启用状态必须是布尔值");
             if(a.has("off")&&!(a.opt("off") instanceof Boolean))throw invalid("停用状态必须是布尔值");
-            for(String k:new String[]{"token","access","refresh","jwt","idToken","deviceToken","deviceRefresh","key","devicePrivateKey","devicePublicKey"}) {
+            for(String k:new String[]{"token","access","refresh","jwt","idToken","deviceToken","deviceRefresh","key","devicePrivateKey","devicePublicKey","cookie"}) {
                 Object v=a.opt(k);if(v!=null&&v!=JSONObject.NULL&&!(v instanceof String))throw invalid("凭据字段类型不正确");
                 if(v instanceof String && ((String)v).length()>256*1024)throw invalid("单项凭据过长");
                 if(v instanceof String && !k.endsWith("Key") && !k.equals("refresh") && ((String)v).matches("(?s).*[\\x00-\\x1f\\x7f].*"))throw invalid("凭据包含非法控制字符");
@@ -288,6 +289,8 @@ final class AccountTransferCodec {
             if("keys".equals(e.kind))throw invalid("API Key字段缺失");
             if(a.optString("token").isEmpty()&&!a.optString("access").isEmpty())a.put("token",a.optString("access"));
             if(a.optString("token").isEmpty()&&!a.optString("jwt").isEmpty())a.put("token",a.optString("jwt"));
+            if(a.optString("token").isEmpty()&&!a.optString("cookie").isEmpty())a.put("token",a.optString("cookie"));
+            if("doubao-work".equals(e.provider)&&a.optString("cookie").isEmpty()&&!a.optString("token").isEmpty())a.put("cookie",a.optString("token"));
             if(a.optString("token").isEmpty())throw invalid("缺少访问凭据；仅刷新令牌需先在原软件完成续期");
             if(KEY_PROVIDERS.contains(e.provider)) {
                 e.kind="keys";e.value=new JSONObject().put("key",a.getString("token")).put("enabled",a.optBoolean("enabled",true));return;

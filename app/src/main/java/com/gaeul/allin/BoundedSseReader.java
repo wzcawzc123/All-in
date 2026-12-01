@@ -15,10 +15,14 @@ final class BoundedSseReader extends BufferedReader {
     private long held,used;
     private boolean skipLf,closed;
     private final int maxLine;
-    BoundedSseReader(Reader input){this(input,MAX_LINE_CHARS);}
-    BoundedSseReader(Reader input,int limit){super(input,4096);maxLine=limit;}
+    private final boolean trackBudget;
+    BoundedSseReader(Reader input){this(input,MAX_LINE_CHARS,true);}
+    BoundedSseReader(Reader input,int limit){this(input,limit,true);}
+    BoundedSseReader(Reader input,int limit,boolean trackBudget){super(input,4096);maxLine=limit;this.trackBudget=trackBudget;}
     static long activeBytes(){return ACTIVE.get();}
+    void releaseBudget(){release();}
     private void reserve()throws IOException {
+        if(!trackBudget)return;
         // Conservative eight bytes per character includes builder capacity/copies and UTF-8.
         // Reserve a bounded chunk; only replenishment touches the global atomic.
         if(used==held) for(;;) {
@@ -30,7 +34,7 @@ final class BoundedSseReader extends BufferedReader {
         }
         used+=8;
     }
-    private void release(){long n=held;held=0;used=0;if(n!=0)ACTIVE.addAndGet(-n);}
+    private void release(){if(!trackBudget)return;long n=held;held=0;used=0;if(n!=0)ACTIVE.addAndGet(-n);}
     private String line()throws IOException {
         StringBuilder b=new StringBuilder();
         for(;;){int c=super.read();if(skipLf){skipLf=false;if(c=='\n')continue;}
@@ -41,7 +45,7 @@ final class BoundedSseReader extends BufferedReader {
         }
     }
     @Override public String readLine()throws IOException {
-        release();try{return line();}catch(IOException e){release();throw e;}
+        release();try{return line();}catch(Throwable t){release();throw t;}
     }
     static final class Event {
         final String data,metadata;final boolean hasData;
@@ -63,7 +67,7 @@ final class BoundedSseReader extends BufferedReader {
             int colon=l.indexOf(':');String field=colon<0?l:l.substring(0,colon);String value=colon<0?"":l.substring(colon+1);if(value.startsWith(" "))value=value.substring(1);
             if(field.equals("data")){if(has)data.append('\n');data.append(value);has=true;}
             else meta.append(l).append('\n');
-        }}catch(IOException e){release();throw e;}
+        }}catch(Throwable t){release();throw t;}
     }
     @Override public void close()throws IOException {if(closed)return;closed=true;try{super.close();}finally{release();}}
 }

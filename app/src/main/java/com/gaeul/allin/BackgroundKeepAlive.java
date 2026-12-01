@@ -23,9 +23,9 @@ final class BackgroundKeepAlive {
     private View overlay;
     private volatile boolean overlayAttached, audioPlaying;
     private boolean closed;
-    private boolean retryAudio = true;
+    private final AudioRetryPolicy retryPolicy = new AudioRetryPolicy();
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Runnable retry = this::requestAudioRefresh;
+    private final Runnable retry = () -> requestAudioRefresh(true);
     private volatile String overlayError = "", audioError = "";
     private volatile AudioWorker audio;
     BackgroundKeepAlive(Context context) { this.context = context; current = this; }
@@ -56,13 +56,21 @@ final class BackgroundKeepAlive {
     }
     // All lifecycle methods run on the main thread; each audio worker owns its track.
     void refresh(boolean audioAllowed) {
+        refresh(audioAllowed, false);
+    }
+
+    void refresh(boolean audioAllowed, boolean fromRetry) {
         if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("main thread required");
         if (enabled(context,"overlay") && overlayGranted(context)) attach();
         else { detach(); overlayError = enabled(context,"overlay") ? "需要授予悬浮窗权限" : ""; }
         if (audioEnabled(context) && audioAllowed) {
+            if (!fromRetry) {
+                retryPolicy.onExternalRefresh();
+                main.removeCallbacks(retry);
+            }
             if (audio == null) { audioError = ""; audio = new AudioWorker(); audio.start(); }
         } else {
-            retryAudio = true;
+            retryPolicy.reset();
             main.removeCallbacks(retry);
             stopAudio(); audioError = audioEnabled(context) ? "媒体前台服务未启动" : "";
         }
@@ -90,8 +98,8 @@ final class BackgroundKeepAlive {
         }
     }
     private void stopAudio() { if (audio != null) audio.shutdown(); audioPlaying = false; }
-    private void requestAudioRefresh() { if (!closed) GatewayService.refreshKeepAlive(context); }
-    void close() { closed = true; main.removeCallbacks(retry); detach(); stopAudio(); if (current == this) current = null; }
+    private void requestAudioRefresh(boolean fromRetry) { if (!closed) GatewayService.refreshKeepAlive(context, fromRetry); }
+    void close() { closed = true; retryPolicy.reset(); main.removeCallbacks(retry); detach(); stopAudio(); if (current == this) current = null; }
     private final class AudioWorker extends Thread {
         private volatile boolean stopped;
         AudioWorker() { super("allin-silent-audio"); setDaemon(true); }
@@ -122,7 +130,12 @@ final class BackgroundKeepAlive {
                     if (stopped) break;
                     if (!announced) {
                         announced = true;
-                        main.post(() -> { if (!stopped && !closed && audio == this) audioPlaying = true; });
+                        main.post(() -> {
+                            if (!stopped && !closed && audio == this) {
+                                audioPlaying = true;
+                                retryPolicy.onPlaying();
+                            }
+                        });
                     }
                     next += 100;
                     long delay = next - android.os.SystemClock.elapsedRealtime();
@@ -138,10 +151,13 @@ final class BackgroundKeepAlive {
                     audioPlaying = false;
                     audio = null;
                     if (closed) return;
-                    if (stopped) requestAudioRefresh();
-                    else if (retryAudio && audioEnabled(context)) {
-                        retryAudio = false;
-                        main.postDelayed(retry, 2000);
+                    if (stopped) requestAudioRefresh(false);
+                    else if (audioEnabled(context)) {
+                        long delay = retryPolicy.nextDelayMs();
+                        if (delay > 0L) {
+                            main.removeCallbacks(retry);
+                            main.postDelayed(retry, delay);
+                        }
                     }
                 });
             }

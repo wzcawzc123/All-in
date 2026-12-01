@@ -1,7 +1,7 @@
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 const html=fs.readFileSync('app/src/main/assets/dashboard.html','utf8');
 for(const m of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) new vm.Script(m[1]);
-const cards=['workbuddy-ai','loomy','workbuddy','raccoon','catpaw','github-copilot','minimax-code','deepseek_web','zcode','qoder_cn','cline','codex','antigravity','trae-cn'];
+const cards=['workbuddy-ai','loomy','workbuddy','raccoon','catpaw','github-copilot','minimax-code','deepseek_web','zcode','qoder_cn','cline','codex','antigravity','trae-cn','doubao-work'];
 const commercial=['deepseek','siliconflow','openai','anthropic','openrouter','tencent'];
 for(const p of cards){const start=html.lastIndexOf('<div class="card"',html.indexOf('data-provider-logo="'+p+'"'));const end=html.indexOf('<!--',start+1);const card=html.slice(start,end<0?undefined:end);assert(card.includes('onclick="providerEndpointProbe(\''+p+'\')"'),p);assert(card.includes('id="endpoint-probe-status-'+p+'"'),p);}
 for(const p of ['workbuddy','raccoon']) assert(html.includes('onclick="triggerPlatformLogin(\''+p+'\')"'));

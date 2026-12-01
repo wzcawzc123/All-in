@@ -23,7 +23,7 @@ let n=0;function check(v,m){n++;if(!v)throw Error(m)}
  fail=2;await saveAccountRouting('workbuddy','pace');check(providerUnknown.has('workbuddy'),'unknown write not fenced');
  const before=calls.length;await saveAccountRouting('workbuddy','rotate');check(calls.length===before,'uncertain account settings overwritten');
  providerUnknown.clear();await saveAccountRouting('workbuddy','<img>');check(calls.length===before,'unknown strategy accepted');
- for(const id of ['workbuddy','workbuddy-ai','zcode','trae-cn','catpaw','deepseek_web','raccoon','loomy','deepseek','siliconflow','openai','anthropic','openrouter','tencent','qoder_cn','cline','codex','antigravity','github-copilot','minimax-code']){const box=document.createElement('div');renderAccountRouting(box,{id});check(box.querySelectorAll('button').length===3,'missing '+id);}
+ for(const id of ['workbuddy','workbuddy-ai','zcode','trae-cn','doubao-work','catpaw','deepseek_web','raccoon','loomy','deepseek','siliconflow','openai','anthropic','openrouter','tencent','qoder_cn','cline','codex','antigravity','github-copilot','minimax-code']){const box=document.createElement('div');renderAccountRouting(box,{id});check(box.querySelectorAll('button').length===3,'missing '+id);}
  document.getElementById('result').textContent='PASS '+n;
 })().catch(e=>document.getElementById('result').textContent='FAIL '+e.message);
 </script>`;

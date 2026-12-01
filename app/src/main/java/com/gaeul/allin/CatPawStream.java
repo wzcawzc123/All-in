@@ -72,6 +72,7 @@ final class CatPawStream extends InputStream {
     private static JSONObject body(String conv,String msg,String prompt,int model)throws Exception{return new JSONObject().put("conversationId",conv).put("message",CatPawAuth.userMessage(msg,prompt)).put("modelType",model).put("source","CatX").put("mode","CATX_APP").put("permissionMode","unsafeBypassPermissions").put("toolVersion","2.0.2");}
     private static final int MAX_LINE=16*1024*1024;
     private final Reply reply;private final RequestContext request;private final Reader reader;private final String model,id="chatcmpl-"+UUID.randomUUID().toString();private final long created=System.currentTimeMillis()/1000;
+    private JSONObject usage;
     private String text="",reasoning="";private boolean terminal,closed,primed,role,finished;private ByteArrayInputStream pending=new ByteArrayInputStream(new byte[0]);
     private final JSONArray tools;
     private final Object toolChoice;
@@ -121,6 +122,7 @@ final class CatPawStream extends InputStream {
             out.append(chunk(new JSONObject().put("content", text), null));
         }
         out.append(chunk(new JSONObject(), calls.length() == 0 ? "stop" : "tool_calls"));
+        if(usage!=null)out.append("data: ").append(CatPawUsage.chunk(id,created,model,usage)).append("\n\n");
         out.append("data: [DONE]\n\n");
         terminal = true;
         pending = new ByteArrayInputStream(out.toString().getBytes(StandardCharsets.UTF_8));
@@ -138,6 +140,7 @@ final class CatPawStream extends InputStream {
     private void fill()throws Exception {
         while(pending.available()==0&&!terminal){if(finished){done();return;}String line=line();if(line==null){if(!finished)throw new IOException("CatPaw stream ended without terminal evidence");done();return;}if(!line.startsWith("data:"))continue;String data=line.substring(5).trim();if(data.isEmpty())continue;if("[DONE]".equals(data)){done();return;}
             new BoundedStrictJson(data).run();JSONObject frame=new JSONObject(data);if(!frame.isNull("error")){JSONObject error=frame.optJSONObject("error");Integer code=error==null?null:code(error.opt("code"));int status=error!=null&&error.optString("message").contains("余额不足")?402:business(code);throw new CatPawAuth.Failure(status,code,true);}
+            JSONObject reported=CatPawUsage.fromFrame(frame);if(reported!=null)usage=reported;
             JSONObject message=frame.optJSONObject("message");if(message==null){if(!frame.isNull("message"))throw new IOException("CatPaw invalid message");continue;}JSONArray parts=message.optJSONArray("content");if(parts==null){if(message.has("content"))throw new IOException("CatPaw invalid content");if(businessFinished(frame,message))finished=true;continue;}
             StringBuilder t=new StringBuilder(),r=new StringBuilder();boolean hasText=false,hasReason=false;
             for(int i=0;i<parts.length();i++){JSONObject p=parts.optJSONObject(i);if(p==null)throw new IOException("CatPaw invalid part");if(!"text".equals(p.optString("type")))continue;if(p.has("text")&&!p.isNull("text")){if(!(p.opt("text")instanceof String))throw new IOException("CatPaw invalid text");t.append(p.getString("text"));hasText=true;}if(p.has("reasoningContent")&&!p.isNull("reasoningContent")){if(!(p.opt("reasoningContent")instanceof String))throw new IOException("CatPaw invalid reasoning");r.append(p.getString("reasoningContent"));hasReason=true;}}

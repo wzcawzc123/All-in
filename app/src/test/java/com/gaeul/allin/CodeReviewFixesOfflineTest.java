@@ -622,12 +622,271 @@ public final class CodeReviewFixesOfflineTest {
                 "register after destroy must be rejected");
     }
 
+    private static void testBridgeRequestExecutorDualLaneAndQueuing() throws Exception {
+        // 1. Path classification: fast local control/ledger vs slow outbound endpoints
+        check(!BridgeRequestExecutor.isSlowPath("/api/status"), "status must use fast lane");
+        check(!BridgeRequestExecutor.isSlowPath("/api/config"), "config must use fast lane");
+        check(!BridgeRequestExecutor.isSlowPath("/api/usage/summary?days=7&group=model"), "usage summary must use fast lane");
+        check(!BridgeRequestExecutor.isSlowPath("/api/usage/heatmap"), "heatmap must use fast lane");
+        check(!BridgeRequestExecutor.isSlowPath("/api/quota?hours=24"), "quota must use fast lane");
+        check(!BridgeRequestExecutor.isSlowPath("/api/sessions?limit=50"), "sessions must use fast lane");
+        check(!BridgeRequestExecutor.isSlowPath("/api/guard"), "guard must use fast lane");
+
+        check(BridgeRequestExecutor.isSlowPath("/api/providers/billing?provider=workbuddy"), "billing must use slow lane");
+        check(BridgeRequestExecutor.isSlowPath("/api/auth/workbuddy/sync-models"), "sync-models must use slow lane");
+        check(BridgeRequestExecutor.isSlowPath("/api/checkin/status"), "checkin must use slow lane");
+        check(BridgeRequestExecutor.isSlowPath("/api/workbuddy-tasks/status"), "workbuddy-tasks must use slow lane");
+        check(BridgeRequestExecutor.isSlowPath("/api/providers/workbuddy/endpoint-probe"), "endpoint-probe must use slow lane");
+        check(BridgeRequestExecutor.isSlowPath("/api/antigravity/probe"), "probe must use slow lane");
+
+        // 2. Saturated slow lane must never starve or reject fast lane; fast lane must run concurrently & queue bursts
+        BridgeRequestExecutor exec = new BridgeRequestExecutor(2, 2, 4, 2, 2, 2);
+        CountDownLatch slowEntered = new CountDownLatch(2);
+        CountDownLatch slowRelease = new CountDownLatch(1);
+        try {
+            // Fill 2 running + 2 queued in slow lane
+            for (int i = 0; i < 4; i++) {
+                exec.execute("/api/providers/billing?provider=workbuddy", () -> {
+                    slowEntered.countDown();
+                    try { slowRelease.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                });
+            }
+            check(slowEntered.await(3, TimeUnit.SECONDS), "slow lane workers entered");
+            boolean slowOverflowed = false;
+            try {
+                exec.execute("/api/providers/billing?provider=codex", () -> {});
+            } catch (RejectedExecutionException expected) {
+                slowOverflowed = true;
+            }
+            check(slowOverflowed, "5th slow task beyond 2+2 capacity must reject cleanly without blocking caller");
+
+            // While slow lane is completely saturated, fast lane must handle burst of 6 tasks concurrently (2 running + 4 queued)
+            CountDownLatch fastDone = new CountDownLatch(6);
+            AtomicInteger fastInFlight = new AtomicInteger();
+            AtomicInteger fastPeak = new AtomicInteger();
+            for (int i = 0; i < 6; i++) {
+                final String p = (i % 2 == 0) ? "/api/usage/summary?days=7" : "/api/status";
+                exec.execute(p, () -> {
+                    int now = fastInFlight.incrementAndGet();
+                    fastPeak.accumulateAndGet(now, Math::max);
+                    try { Thread.sleep(40); } catch (InterruptedException ignored) {}
+                    finally {
+                        fastInFlight.decrementAndGet();
+                        fastDone.countDown();
+                    }
+                });
+            }
+            check(fastDone.await(3, TimeUnit.SECONDS), "fast lane must complete all 6 burst tasks while slow lane is saturated");
+            check(fastPeak.get() >= 2, "fast lane corePoolSize must allow real concurrency (not single-thread queue degradation), peak=" + fastPeak.get());
+        } finally {
+            slowRelease.countDown();
+            exec.shutdownNow();
+        }
+    }
+
+    private static void testUsageLedgerQuotaSnapshotParity() throws Exception {
+        File tmpDir = java.nio.file.Files.createTempDirectory("allin-quota-snap-").toFile();
+        try {
+            UsageLedger.init(tmpDir);
+            long now = System.currentTimeMillis();
+            UsageLedger.Row r1 = new UsageLedger.Row();
+            r1.t = now - 60_000L;
+            r1.prov = "workbuddy";
+            r1.model = "glm-5.3";
+            r1.in = 120;
+            r1.out = 80;
+            r1.ms = 420;
+            r1.status = 200;
+            r1.requestId = "qsnap-1";
+            r1.attempt = 1;
+            r1.terminal = true;
+            r1.usageSource = "known";
+            r1.inputKnown = true;
+            r1.outputKnown = true;
+            r1.hour = 10;
+            UsageLedger.record(r1);
+
+            UsageLedger.Row r2 = new UsageLedger.Row();
+            r2.t = now - 30_000L;
+            r2.prov = "trae-cn";
+            r2.model = "deepseek-v4.1";
+            r2.in = 50;
+            r2.out = 0;
+            r2.ms = 180;
+            r2.status = 502;
+            r2.err = "upstream";
+            r2.requestId = "qsnap-2";
+            r2.attempt = 1;
+            r2.terminal = true;
+            r2.usageSource = "partial";
+            r2.inputKnown = true;
+            r2.outputKnown = false;
+            r2.hour = 15;
+            UsageLedger.record(r2);
+
+            UsageLedger.QuotaSnapshot snap = UsageLedger.quotaSnapshot(1);
+            long[] win = UsageLedger.windowTotals(1);
+            JSONArray provs = UsageLedger.providerStats(1);
+            JSONArray hours = UsageLedger.hourlyStats(1);
+
+            check(snap.totals[0] == win[0] && snap.totals[1] == win[1] && snap.totals[2] == win[2],
+                    "quotaSnapshot totals must match windowTotals");
+            check(snap.providers.toString().equals(provs.toString()),
+                    "quotaSnapshot providers must match providerStats: " + snap.providers + " vs " + provs);
+            check(snap.hourly.toString().equals(hours.toString()),
+                    "quotaSnapshot hourly must match hourlyStats");
+            check(snap.totals[0] == 2 && snap.totals[1] == 250 && snap.totals[2] == 1,
+                    "quotaSnapshot expected 2 req, 250 tok, 1 fail");
+
+            // Also verify single-pass summary() recent top-50 ordering parity across 65 out-of-order rows.
+            for (int i = 0; i < 65; i++) {
+                UsageLedger.Row rx = new UsageLedger.Row();
+                // Interleave timestamps so min-heap eviction and descending sort are exercised.
+                long offset = ((i * 17) % 65) * 1000L;
+                rx.t = now - 10_000L - offset;
+                rx.prov = "workbuddy";
+                rx.model = "m-" + i;
+                rx.in = 10;
+                rx.out = 5;
+                rx.ms = 100;
+                rx.status = 200;
+                rx.requestId = "recent-" + i;
+                rx.attempt = 1;
+                rx.terminal = true;
+                rx.usageSource = "known";
+                rx.inputKnown = true;
+                rx.outputKnown = true;
+                rx.hour = 12;
+                UsageLedger.record(rx);
+            }
+            JSONObject sum = UsageLedger.summary(7, "model");
+            JSONArray recent = sum.getJSONArray("recent");
+            check(recent.length() == 50, "summary recent capped at 50, got " + recent.length());
+            long prevT = Long.MAX_VALUE;
+            for (int i = 0; i < recent.length(); i++) {
+                long curT = recent.getJSONObject(i).getLong("t");
+                check(curT <= prevT, "summary recent must be descending at " + i);
+                prevT = curT;
+            }
+            check(recent.getJSONObject(0).getLong("t") >= now - 10_000L, "newest row retained in single-pass summary");
+        } finally {
+            UsageLedger.init(null);
+            File[] files = tmpDir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f.isDirectory()) {
+                        File[] sub = f.listFiles();
+                        if (sub != null) for (File sf : sub) sf.delete();
+                    }
+                    f.delete();
+                }
+            }
+            tmpDir.delete();
+        }
+    }
+
+    private static void testBoundedSseReaderExceptionAndReleaseBudget() throws Exception {
+        long baseline = BoundedSseReader.activeBytes();
+
+        // 1. RuntimeException mid-line must release reserved bytes immediately
+        final boolean[] underlyingClosed = {false};
+        Reader throwingReader = new Reader() {
+            int calls = 0;
+            @Override public int read(char[] cbuf, int off, int len) {
+                if (calls++ == 0) {
+                    cbuf[off] = 'a';
+                    return 1;
+                }
+                throw new IllegalStateException("boom-mid-line");
+            }
+            @Override public void close() { underlyingClosed[0] = true; }
+        };
+        BoundedSseReader r1 = new BoundedSseReader(throwingReader);
+        boolean threw = false;
+        try { r1.readLine(); } catch (IllegalStateException expected) { threw = true; }
+        check(threw, "readLine must propagate RuntimeException");
+        check(BoundedSseReader.activeBytes() == baseline, "readLine RuntimeException must not leak SSE budget");
+
+        // 2. releaseBudget() returns budget idempotently WITHOUT closing underlying Reader
+        Reader okReader = new java.io.StringReader("data: hello\n\ndata: world\n\n") {
+            @Override public void close() { underlyingClosed[0] = true; super.close(); }
+        };
+        underlyingClosed[0] = false;
+        BoundedSseReader r2 = new BoundedSseReader(okReader);
+        String firstLine = r2.readLine();
+        check("data: hello".equals(firstLine), "readLine returned line");
+        check(BoundedSseReader.activeBytes() > baseline, "activeBytes reserved while holding line");
+        r2.releaseBudget();
+        r2.releaseBudget();
+        check(BoundedSseReader.activeBytes() == baseline, "releaseBudget must return budget idempotently");
+        check(!underlyingClosed[0], "releaseBudget must not close caller's underlying stream");
+
+        // 3. Untracked mode (used by UsageLedger) does not consume SSE budget but still enforces maxLine
+        BoundedSseReader untracked = new BoundedSseReader(new java.io.StringReader("1234567890\n"), 5, false);
+        boolean lineLimitHit = false;
+        try { untracked.readLine(); } catch (IOException expected) { lineLimitHit = true; }
+        check(lineLimitHit, "untracked BoundedSseReader must still enforce maxLine limit");
+        check(BoundedSseReader.activeBytes() == baseline, "untracked BoundedSseReader must not touch SSE budget");
+        untracked.close();
+
+        // 4. TraeStream.aggregate() exception path must not leak SSE budget
+        byte[] badTrae = "event: message\ndata: not-json\n\n".getBytes(StandardCharsets.UTF_8);
+        boolean traeFailed = false;
+        try (TraeStream ts = new TraeStream(new java.io.ByteArrayInputStream(badTrae), null, "m", null, null)) {
+            ts.aggregate();
+        } catch (Exception expected) {
+            traeFailed = true;
+        }
+        check(traeFailed, "malformed TraeStream must fail");
+        check(BoundedSseReader.activeBytes() == baseline, "TraeStream.aggregate failure must not leak SSE budget");
+    }
+
+    private static void testAudioRetryPolicyBoundedBackoff() {
+        AudioRetryPolicy policy = new AudioRetryPolicy();
+        check(policy.nextDelayMs() == 2_000L, "1st retry 2s");
+        check(policy.nextDelayMs() == 4_000L, "2nd retry 4s");
+        check(policy.nextDelayMs() == 8_000L, "3rd retry 8s");
+        check(policy.nextDelayMs() == 16_000L, "4th retry 16s");
+        check(policy.nextDelayMs() == 32_000L, "5th retry 32s");
+        check(policy.nextDelayMs() == -1L, "6th retry stopped");
+        check(policy.attemptsUsed() == 5, "attempts capped at 5");
+        policy.onExternalRefresh();
+        check(policy.attemptsUsed() == 0 && policy.nextDelayMs() == 2_000L, "external refresh resets budget");
+        policy.onPlaying();
+        check(policy.attemptsUsed() == 0 && policy.nextDelayMs() == 2_000L, "confirmed playback resets budget");
+        policy.reset();
+        check(policy.attemptsUsed() == 0, "reset clears attempts");
+    }
+
+    private static void testGatewayStoppingGuard() throws Exception {
+        JSONObject cfg = new JSONObject()
+                .put("setup", new JSONObject().put("done", true))
+                .put("server", new JSONObject().put("authKey", "fixture-auth"))
+                .put("providers", new JSONArray());
+        GatewayServer srv = RoutingSetupOfflineTest.server(cfg);
+        try {
+            java.lang.reflect.Field stoppingField = GatewayServer.class.getDeclaredField("stopping");
+            stoppingField.setAccessible(true);
+            stoppingField.setBoolean(srv, true);
+            NanoHTTPD.IHTTPSession req = RoutingSetupOfflineTest.request("127.0.0.1", "/api/status", "GET", "", GatewayManagementCredential.get());
+            NanoHTTPD.Response resp = srv.serve(req);
+            check(resp.getStatus().getRequestStatus() == 503, "stopping gateway must reject /api/status with 503, got " + resp.getStatus().getRequestStatus());
+        } finally {
+            srv.stop();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         NetworkPolicy.configure(null);
         testPbkdf2FallbackMatchesJdk();
         testPrivacyMaskerModernKeysAndJsonIntegrity();
         testPrivacyMaskJsonContextualExemptions();
         testBridgeRequestRegistryFastCancelRaceAndCleanup();
+        testBridgeRequestExecutorDualLaneAndQueuing();
+        testUsageLedgerQuotaSnapshotParity();
+        testBoundedSseReaderExceptionAndReleaseBudget();
+        testAudioRetryPolicyBoundedBackoff();
+        testGatewayStoppingGuard();
         testResponsesReasoningTextDeltaStream();
         testMiddlewareArraySystemAndDeepClone();
         testCustomProviderSelfLoopHardening();

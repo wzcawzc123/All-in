@@ -19,6 +19,9 @@ public final class TraeStream extends InputStream {
     private int offset, skipped, frameSize;
     private boolean done, closed;
     private JSONObject lastUsage;
+    private java.util.function.Function<JSONObject,JSONObject> settlement;
+
+    void settleWith(java.util.function.Function<JSONObject,JSONObject> settlement) {this.settlement=settlement;}
     private int held = -1;
 
     public TraeStream(InputStream upstream, JSONArray tools, String model, RequestContext request, UsageSink sink) {
@@ -80,10 +83,21 @@ public final class TraeStream extends InputStream {
                 ByteArrayOutputStream out=new ByteArrayOutputStream();
                 if (structured != null) chunks = structured.accept(chunks);
                 for(JSONObject chunk:chunks) { byte[] b=("data: "+chunk.toString()+"\n\n").getBytes(StandardCharsets.UTF_8); if(out.size()+b.length>TOTAL_LIMIT)throw new IOException("Trae 输出超过大小限制"); out.write(b); }
-                if(decoder.terminal) { if(decoder.usage!=null) { JSONObject usageChunk=new JSONObject().put("id",decoder.chunkId()).put("object","chat.completion.chunk").put("created",decoder.createdAt()).put("model",decoder.modelName()).put("choices",new JSONArray()).put("usage",decoder.usage); out.write(("data: "+usageChunk.toString()+"\n\n").getBytes(StandardCharsets.UTF_8)); } out.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8)); done=true; }
+                if(decoder.terminal) {
+                    if(settlement!=null && lastUsage!=null) {
+                        JSONObject enriched=settlement.apply(lastUsage);
+                        if(enriched!=lastUsage) {lastUsage=enriched;if(sink!=null)sink.accept(lastUsage);}
+                    }
+                    if(lastUsage!=null) { JSONObject usageChunk=new JSONObject().put("id",decoder.chunkId()).put("object","chat.completion.chunk").put("created",decoder.createdAt()).put("model",decoder.modelName()).put("choices",new JSONArray()).put("usage",lastUsage); out.write(("data: "+usageChunk.toString()+"\n\n").getBytes(StandardCharsets.UTF_8)); } out.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8)); done=true; }
                 pending=out.toByteArray(); offset=0;
                 if(pending.length==0) { skipped+=frameSize; if(skipped>TOTAL_LIMIT)throw new IOException("Trae 流缺少有效数据"); } else skipped=0;
-            } catch (TraeProtocol.UpstreamError | TraeResponseFormat.InvalidOutput ex) { throw ex; } catch (Exception ex) { throw new IOException("Trae 流数据无效或上游报错"); }
+            } catch (TraeProtocol.UpstreamError | TraeResponseFormat.InvalidOutput ex) { throw ex; } catch (Exception ex) {
+                String d = ex.getMessage();
+                String safe = (d != null && d.startsWith("Trae protocol:"))
+                        ? d.replaceAll("[^A-Za-z0-9 _.:/-]", "?").substring(0, Math.min(120, d.length()))
+                        : ex.getClass().getSimpleName();
+                throw new IOException("Trae 流数据无效或上游报错", new IOException(safe));
+            }
         }
     }
     public void prime() throws IOException { if(closed)throw new IOException("流已关闭"); fill(); }
@@ -95,17 +109,21 @@ public final class TraeStream extends InputStream {
     }
     @Override public void close() throws IOException { if(!closed){closed=true;reader.close();} }
     public JSONObject aggregate() throws Exception {
-        BufferedReader r=new BoundedSseReader(new InputStreamReader(this,StandardCharsets.UTF_8));
+        BoundedSseReader r=new BoundedSseReader(new InputStreamReader(this,StandardCharsets.UTF_8));
         StringBuilder content=new StringBuilder(), reasoning=new StringBuilder(); JSONArray calls=new JSONArray();
         JSONObject first=null; String finish=null; int total=0; String line;
-        while((line=r.readLine())!=null) {
-            total+=line.getBytes(StandardCharsets.UTF_8).length+1; if(total>TOTAL_LIMIT)throw new IOException("Trae 聚合响应超过大小限制");
-            if(!line.startsWith("data: ") || line.equals("data: [DONE]"))continue;
-            JSONObject chunk=new JSONObject(line.substring(6)); if(first==null)first=chunk;
-            JSONArray choices=chunk.optJSONArray("choices"); if(choices==null||choices.length()==0) { if(chunk.optJSONObject("usage")!=null) continue; throw new IOException("Trae chunk has no choice"); } JSONObject choice=choices.getJSONObject(0), delta=choice.getJSONObject("delta");
-            content.append(delta.optString("content","")); reasoning.append(delta.optString("reasoning_content",""));
-            JSONArray a=delta.optJSONArray("tool_calls"); if(a!=null)for(int i=0;i<a.length();i++){JSONObject c=a.getJSONObject(i); c.remove("index"); calls.put(c);}
-            if(!choice.isNull("finish_reason"))finish=choice.optString("finish_reason");
+        try {
+            while((line=r.readLine())!=null) {
+                total+=line.getBytes(StandardCharsets.UTF_8).length+1; if(total>TOTAL_LIMIT)throw new IOException("Trae 聚合响应超过大小限制");
+                if(!line.startsWith("data: ") || line.equals("data: [DONE]"))continue;
+                JSONObject chunk=new JSONObject(line.substring(6)); if(first==null)first=chunk;
+                JSONArray choices=chunk.optJSONArray("choices"); if(choices==null||choices.length()==0) { if(chunk.optJSONObject("usage")!=null) continue; throw new IOException("Trae chunk has no choice"); } JSONObject choice=choices.getJSONObject(0), delta=choice.getJSONObject("delta");
+                content.append(delta.optString("content","")); reasoning.append(delta.optString("reasoning_content",""));
+                JSONArray a=delta.optJSONArray("tool_calls"); if(a!=null)for(int i=0;i<a.length();i++){JSONObject c=a.getJSONObject(i); c.remove("index"); calls.put(c);}
+                if(!choice.isNull("finish_reason"))finish=choice.optString("finish_reason");
+            }
+        } finally {
+            r.releaseBudget();
         }
         if(first==null)throw new IOException("Trae 响应为空");
         JSONObject message=new JSONObject().put("role","assistant").put("content",content.length()==0?JSONObject.NULL:content.toString());

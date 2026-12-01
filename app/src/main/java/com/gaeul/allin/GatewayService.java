@@ -16,12 +16,19 @@ public class GatewayService extends Service {
     private static final String CHANNEL_ID = "magpie_pocket_channel";
     private static final int NOTIFICATION_ID = 3425;
 
-    private static volatile boolean RUNNING;
+    public static final String EXTRA_MANUAL_START = "manual_start";
+    private static final long STARTUP_GRACE_MS = 12_000L;
     private static volatile boolean TYPED_FOREGROUND_OK;
     private static volatile int FOREGROUND_TYPE_MASK;
     private static volatile GatewayService current;
+    private static volatile Runnable stateListener;
+    private static volatile long lastStartRequestedAt;
     private static volatile String startError = "";
     private static volatile String foregroundStartError = "";
+    private static volatile String lastEngineError = "";
+    private static volatile String lastEnginePhase = "stopped";
+    private static volatile int lastEngineProbeCode;
+    private static volatile String startupStep = "";
     private final Object lifecycle = new Object();
     private static final Object ENGINE_SERIAL = new Object();
     private static final java.util.concurrent.atomic.AtomicInteger PENDING_STOPS = new java.util.concurrent.atomic.AtomicInteger();
@@ -30,23 +37,33 @@ public class GatewayService extends Service {
     // A failed stop keeps the retired listener visible to lifecycle management.
     private volatile boolean backupStopUncertain;
     private volatile boolean disposed;
+    private volatile boolean running;
     private volatile boolean foreground;
     private volatile long createdAt, lastProbeAt, lastProbeMs;
     private volatile int lastCode, failures, restartCount;
     private volatile String phase = "created", lastReason = "", errorType = "";
     private java.util.concurrent.ScheduledExecutorService worker;
     private final java.util.concurrent.atomic.AtomicBoolean checkQueued = new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean manualFollowupQueued = new java.util.concurrent.atomic.AtomicBoolean();
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private BackgroundKeepAlive backgroundKeepAlive;
 
     public static void refreshKeepAlive(Context context) {
+        refreshKeepAlive(context, false);
+    }
+
+    static void refreshKeepAlive(Context context, final boolean fromRetry) {
         new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
-            public void run() { GatewayService s = current; if (s != null && !s.disposed && s.foreground) s.refreshBackgroundExperiment(); }
+            public void run() { GatewayService s = current; if (s != null && !s.disposed && s.foreground) s.refreshBackgroundExperiment(fromRetry); }
         });
     }
 
     private void refreshBackgroundExperiment() {
+        refreshBackgroundExperiment(false);
+    }
+
+    private void refreshBackgroundExperiment(boolean fromRetry) {
         if (backgroundKeepAlive == null) backgroundKeepAlive = new BackgroundKeepAlive(this);
         final boolean wantsAudio = BackgroundKeepAlive.audioEnabled(this);
         int target = ForegroundServicePolicy.typeForSdk(Build.VERSION.SDK_INT, wantsAudio);
@@ -56,31 +73,40 @@ public class GatewayService extends Service {
                 // A rejected type update does not cancel an already established foreground service.
                 foreground = true; TYPED_FOREGROUND_OK = Build.VERSION.SDK_INT >= 29;
                 FOREGROUND_TYPE_MASK = previousType;
-                backgroundKeepAlive.refresh(false); return;
+                backgroundKeepAlive.refresh(false, fromRetry); return;
             }
         }
         boolean allowed = foreground && (Build.VERSION.SDK_INT < 29 || (FOREGROUND_TYPE_MASK & ForegroundServicePolicy.MEDIA_PLAYBACK) != 0);
-        backgroundKeepAlive.refresh(allowed);
+        backgroundKeepAlive.refresh(allowed, fromRetry);
     }
 
-    public static boolean isTypedForeground() { return TYPED_FOREGROUND_OK; }
-    public static int foregroundTypeMask() { return FOREGROUND_TYPE_MASK; }
-    public static String foregroundTypeName() {
-        GatewayService s = current;
-        return s != null && s.foreground ? ForegroundServicePolicy.name(FOREGROUND_TYPE_MASK) : "unknown";
+    public static void setStateListener(Runnable listener) { stateListener = listener; }
+    public static void clearStateListener(Runnable listener) { if (stateListener == listener) stateListener = null; }
+    static void clearStartErrors() { startError = ""; foregroundStartError = ""; lastEngineError = ""; lastEngineProbeCode = 0; }
+    static void noteStartupStep(String step) { startupStep = step == null ? "" : step; }
+    static void markStartRequested() { lastStartRequestedAt = android.os.SystemClock.elapsedRealtime(); }
+    static void recordStartFailure(Throwable t) {
+        startError = classifyError(t);
+        lastEnginePhase = "startRestricted";
+        notifyStateChanged();
     }
-    public static boolean isForegroundStarted() { GatewayService s = current; return s != null && s.foreground; }
-    public static boolean isRunning() { return RUNNING; }
-    /** 最近一次前台服务启动请求的失败原因；空串表示未失败。供磁贴判断是否需要兜底。 */
-    public static String lastStartError() {
-        GatewayService s = current;
-        String e = (s != null && !s.disposed) ? foregroundStartError : startError;
-        return e == null ? "" : e;
+    static String classifyError(Throwable t) {
+        if (t == null) return "StartFailed";
+        Throwable cur = t;
+        for (int i = 0; i < 8 && cur != null; i++) {
+            if (cur instanceof java.net.BindException) return "BindException";
+            String msg = cur.getMessage();
+            if (msg != null && (msg.contains("EADDRINUSE") || msg.contains("Address already in use"))) {
+                return "BindException";
+            }
+            if (cur.getCause() == null || cur.getCause() == cur) break;
+            cur = cur.getCause();
+        }
+        return cur == null ? "StartFailed" : cur.getClass().getSimpleName();
     }
-
     /**
      * 无视当前实例状态，直接请求启动前台服务。
-     * 用于磁贴这类"刚关闭又要打开"的场景：requestHealthCheck 在实例尚未销毁时
+     * 磁贴这类「刚关闭又要打开」的场景用：requestHealthCheck 在实例尚未销毁时
      * 会把请求投给正在退出的实例，导致启动被静默丢弃。
      */
     public static void forceStart(Context context) {
@@ -100,6 +126,117 @@ public class GatewayService extends Service {
             KeepAliveScheduler.recordOutcome(app, "startRestricted", startError);
         }
     }
+    public static String lastStartError() {
+        if (!foregroundStartError.isEmpty()) return foregroundStartError;
+        if (!startError.isEmpty()) return startError;
+        return lastEngineError;
+    }
+    public static com.gaeul.allin.json.JSONObject startupDiagnostic(Context context) {
+        GatewayService s = current;
+        boolean alive = s != null && !s.disposed;
+        boolean enabled = context != null && isGatewayEnabled(context);
+        boolean fg = isForegroundStarted();
+        int port = effectivePort(context);
+        boolean run = bridgeEndpoint() != null;
+        String ph = alive ? s.phase : lastEnginePhase;
+        String step = startupStep;
+        if ("starting".equals(ph) && step != null && !step.isEmpty()) {
+            ph = "starting:" + step;
+        }
+        int probeCode = alive ? s.lastCode : lastEngineProbeCode;
+        String err = !foregroundStartError.isEmpty() ? foregroundStartError
+                : !startError.isEmpty() ? startError
+                : (alive && s.errorType != null && !s.errorType.isEmpty() ? s.errorType : lastEngineError);
+        return buildDiagnostic(run, enabled, fg, ph, err, probeCode, port);
+    }
+    static com.gaeul.allin.json.JSONObject buildDiagnostic(boolean running, boolean enabled, boolean foreground,
+                                                           String phase, String error, int probeCode) {
+        return buildDiagnostic(running, enabled, foreground, phase, error, probeCode, GATEWAY_PORT);
+    }
+    static com.gaeul.allin.json.JSONObject buildDiagnostic(boolean running, boolean enabled, boolean foreground,
+                                                           String phase, String error, int probeCode, int port) {
+        int activePort = GatewayPort.parseOrDefault(port);
+        String ph = phase == null ? "stopped" : phase;
+        String err = error == null ? "" : error;
+        boolean portConflict = "BindException".equals(err)
+                || "IdentityMismatch".equals(err)
+                || ("HttpStatus".equals(err) && (probeCode == 401 || probeCode == 403 || probeCode == 404));
+        boolean fgRestricted = "foregroundStartFailed".equals(ph)
+                || "startRestricted".equals(ph)
+                || err.contains("ForegroundService")
+                || "SecurityException".equals(err);
+        String message = "";
+        if (!running) {
+            if (portConflict) {
+                message = "⚠️ 端口 " + activePort + " 已被其他应用（如 Magpie 或旧版网关）占用，可关闭占用程序或切换备用端口（"
+                        + err + (probeCode > 0 ? " / HTTP " + probeCode : "") + "）";
+            } else if (fgRestricted) {
+                message = "⚠️ 系统拦截了前台服务启动（" + (err.isEmpty() ? ph : err)
+                        + "），请检查通知权限、后台自启动和无限制电池策略";
+            } else if (!err.isEmpty()) {
+                message = "⚠️ 网关启动失败（" + ph + " / " + err + "）";
+            } else if (!enabled) {
+                message = "";
+            } else {
+                message = "⚠️ 网关未就绪（phase=" + ph + "，fg=" + foreground + "）";
+            }
+        }
+        com.gaeul.allin.json.JSONObject out = new com.gaeul.allin.json.JSONObject();
+        try {
+            out.put("running", running);
+            out.put("enabled", enabled);
+            out.put("foreground", foreground);
+            out.put("port", activePort);
+            out.put("defaultPort", GATEWAY_PORT);
+            out.put("phase", ph);
+            out.put("error", err);
+            out.put("probeCode", probeCode);
+            out.put("portConflict", portConflict);
+            out.put("fgRestricted", fgRestricted);
+            out.put("message", message);
+        } catch (Throwable ignored) { }
+        return out;
+    }
+    private static void notifyStateChanged() {
+        final Runnable listener = stateListener;
+        if (listener == null) return;
+        try {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(listener);
+        } catch (Throwable ignored) { }
+    }
+    /** True while an enabled gateway is actively booting/probing and has not errored out. */
+    public static boolean isStartupInProgress(Context context) {
+        if (context == null || !isGatewayEnabled(context)) return false;
+        if (!foregroundStartError.isEmpty() || !startError.isEmpty()) return false;
+        GatewayService owner = current;
+        if (owner != null && !owner.disposed) {
+            if (owner.running) return false;
+            String p = owner.phase;
+            return "created".equals(p) || "starting".equals(p) || (p != null && p.startsWith("starting:"))
+                    || "awaitingProbe".equals(p) || "waitingForStop".equals(p) || "probing".equals(p) || "restarting".equals(p);
+        }
+        long reqAt = lastStartRequestedAt;
+        return reqAt > 0L && (android.os.SystemClock.elapsedRealtime() - reqAt) < STARTUP_GRACE_MS;
+    }
+    public static boolean isTypedForeground() { return TYPED_FOREGROUND_OK; }
+    public static int foregroundTypeMask() { return FOREGROUND_TYPE_MASK; }
+    public static String foregroundTypeName() {
+        GatewayService s = current;
+        return s != null && s.foreground ? ForegroundServicePolicy.name(FOREGROUND_TYPE_MASK) : "unknown";
+    }
+    public static boolean isForegroundStarted() { GatewayService s = current; return s != null && s.foreground; }
+    public static boolean isRunning() {
+        GatewayService owner = current;
+        return owner != null && !owner.disposed && owner.running;
+    }
+    static LocalBridge.Endpoint bridgeEndpoint() {
+        GatewayService owner = current;
+        if (owner == null || owner.disposed || !owner.running) return null;
+        GatewayServer listener = owner.server;
+        LocalBridge.Endpoint endpoint = listener == null ? null : listener.bridgeEndpoint();
+        return endpoint != null && endpoint.port == GatewayPort.current() ? endpoint : null;
+    }
+
     public static boolean isGatewayEnabled(Context context) {
         try { return context.getSharedPreferences("magpie_prefs", MODE_PRIVATE)
                 .getBoolean("gateway_enabled", true); }
@@ -173,13 +310,16 @@ public class GatewayService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         createdAt = System.currentTimeMillis();
-        synchronized (ENGINE_SERIAL) { current = this; }
+        current = this;
         createNotificationChannel();
         if (!startForegroundNotification()) {
             phase = "foregroundStartFailed";
-            RUNNING = false;
+            lastEnginePhase = "foregroundStartFailed";
+            lastEngineError = foregroundStartError;
+            running = false;
             KeepAliveScheduler.cancel(this);
             KeepAliveScheduler.recordOutcome(this, "foregroundStartFailed", foregroundStartError);
+            notifyStateChanged();
             stopSelf();
             return;
         }
@@ -195,7 +335,7 @@ public class GatewayService extends Service {
         worker = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
         worker.scheduleWithFixedDelay(new Runnable() {
             public void run() {
-                try { check("periodic"); } catch (Throwable t) { RUNNING = false; errorType = t.getClass().getSimpleName(); phase = "checkError"; }
+                try { check("periodic"); } catch (Throwable t) { running = false; errorType = t.getClass().getSimpleName(); phase = "checkError"; }
             }
         }, 2, 12, java.util.concurrent.TimeUnit.SECONDS);
     }
@@ -204,7 +344,7 @@ public class GatewayService extends Service {
         java.util.concurrent.ScheduledExecutorService w = worker;
         if (w == null || disposed || !checkQueued.compareAndSet(false, true)) return;
         try { w.execute(new Runnable() { public void run() {
-            try { check(reason); } catch (Throwable t) { RUNNING = false; errorType = t.getClass().getSimpleName(); phase = "checkError"; }
+            try { check(reason); } catch (Throwable t) { running = false; errorType = t.getClass().getSimpleName(); phase = "checkError"; }
             finally { checkQueued.set(false); }
         } }); } catch (java.util.concurrent.RejectedExecutionException ignored) { checkQueued.set(false); }
     }
@@ -212,6 +352,11 @@ public class GatewayService extends Service {
     private void check(String reason) {
         if (disposed || !isGatewayEnabled(this)) return;
         lastReason = safeReason(reason);
+        if ("manual".equals(reason)) {
+            synchronized (lifecycle) {
+                recoveryPolicy.resetStartBackoff();
+            }
+        }
         GatewayServer own = server;
         if (backupStopUncertain) {
             synchronized (ENGINE_SERIAL) {
@@ -220,42 +365,84 @@ public class GatewayService extends Service {
                     if (own != null) own.stop();
                     synchronized (lifecycle) { if (server == own) server = null; backupStopUncertain = false; }
                 } catch (Throwable stopFailure) {
-                    RUNNING = false; phase = "restoreStopFailed"; errorType = stopFailure.getClass().getSimpleName();
+                    running = false; phase = "restoreStopFailed"; errorType = stopFailure.getClass().getSimpleName();
                     scheduleFollowup(2000L); return;
                 }
             }
             startEngine(); return;
         }
         if (own == null || !own.isAlive()) {
-            RUNNING = false;
+            running = false;
+            startEngine();
+            return;
+        }
+        int desiredPort = effectivePort(this);
+        if (own.getListeningPort() > 0 && own.getListeningPort() != desiredPort) {
+            // Explicit port switch: stop old listener cleanly under ENGINE_SERIAL and rebind immediately.
+            synchronized (ENGINE_SERIAL) {
+                synchronized (lifecycle) {
+                    if (disposed || !isGatewayEnabled(this) || server != own) return;
+                    running = false;
+                    phase = "restarting";
+                    server = null;
+                    recoveryPolicy.resetStartBackoff();
+                    errorType = "";
+                }
+                try { own.stop(); } catch (Throwable t) { errorType = t.getClass().getSimpleName(); }
+            }
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                if (!disposed && foreground) startForegroundNotification();
+            });
             startEngine();
             return;
         }
         phase = "probing";
         long begin = android.os.SystemClock.elapsedRealtime();
-        HealthProbe.Result result = HealthProbe.probe(own.healthInstanceId());
+        HealthProbe.Result result = HealthProbe.probe(desiredPort, own.healthInstanceId());
         lastProbeMs = android.os.SystemClock.elapsedRealtime() - begin;
         lastProbeAt = System.currentTimeMillis();
         lastCode = result.code;
         errorType = result.error;
+        lastEngineProbeCode = result.code;
+        lastEngineError = result.error == null ? "" : result.error;
         if (disposed || !isGatewayEnabled(this)) return;
         KeepAliveScheduler.recordCheck(this, result.ok, result.code);
         if (result.ok) {
+            boolean becameRunning = false;
             synchronized (lifecycle) {
                 if (disposed || !isGatewayEnabled(this) || server != own) return;
                 recoveryPolicy.probeSucceeded();
                 failures = 0;
                 phase = "healthy";
-                RUNNING = own.isAlive();
+                lastEnginePhase = "healthy";
+                lastEngineError = "";
+                lastEngineProbeCode = result.code;
+                boolean aliveNow = own.isAlive();
+                becameRunning = !running && aliveNow;
+                running = aliveNow;
             }
+            if (becameRunning) notifyStateChanged();
             return;
         }
+        boolean lostHealth = false;
+        int currentFailures;
         synchronized (lifecycle) {
             if (disposed || !isGatewayEnabled(this) || server != own) return;
-            RUNNING = false;
             recoveryPolicy.probeFailed();
             failures = recoveryPolicy.failures();
-            phase = "unhealthy";
+            currentFailures = failures;
+            if (!own.isAlive() || currentFailures >= 2) {
+                if (running) lostHealth = true;
+                running = false;
+                phase = "unhealthy";
+            } else {
+                phase = "probeDegraded";
+            }
+        }
+        if (lostHealth) notifyStateChanged();
+        if (currentFailures == 1 && own.isAlive()) {
+            scheduleFollowup(1500L);
+            return;
         }
         long now = android.os.SystemClock.elapsedRealtime();
         if (!recoveryPolicy.mayRecover(now)) return;
@@ -276,6 +463,10 @@ public class GatewayService extends Service {
     /** 网关固定端口：server.port 不参与 bind（换端口会让已按 3425 配好的客户端全部失联）。 */
     static final int GATEWAY_PORT = 3425;
 
+    static int effectivePort(Context context) {
+        return context == null ? GatewayPort.current() : GatewayPort.current(context);
+    }
+
     /**
      * 按磁盘配置折算出的监听计划创建网关。
      *
@@ -284,8 +475,9 @@ public class GatewayService extends Service {
      * 在日志与 /api/status 的 listenAction 里留下可操作提示。
      */
     static GatewayServer createGatewayServer(Context context) {
+        int port = effectivePort(context);
         GatewayServer.ListenPlan plan = GatewayServer.planListen(
-                context == null ? null : new java.io.File(context.getFilesDir(), "config.json"), GATEWAY_PORT);
+                context == null ? null : new java.io.File(context.getFilesDir(), "config.json"), port);
         if (plan.loopback() && !plan.actionRequired() && plan.loopbackOnlyRequested)
             Log.i("Magpie", "网关仅监听 127.0.0.1（配置 server.loopbackOnly 生效）");
         if (plan.actionRequired())
@@ -295,10 +487,11 @@ public class GatewayService extends Service {
     }
 
     private void startEngine() {
+        boolean shouldNotify = false;
         synchronized (ENGINE_SERIAL) {
             if (disposed || !isGatewayEnabled(this)) return;
             if (backupStopUncertain) { phase = "restoreStopFailed"; scheduleFollowup(2000L); return; }
-            if (PENDING_STOPS.get() > 0) { phase = "waitingForStop"; scheduleFollowup(2000L); return; }
+            if (PENDING_STOPS.get() > 0) { phase = "waitingForStop"; scheduleFollowup(500L); return; }
             long now = android.os.SystemClock.elapsedRealtime();
             if (!recoveryPolicy.mayStart(now)) { phase = "startBackoff"; return; }
             GatewayServer old;
@@ -314,31 +507,70 @@ public class GatewayService extends Service {
             if (old != null) try { old.stop(); } catch (Throwable t) { errorType = t.getClass().getSimpleName(); }
             if (disposed || !isGatewayEnabled(this)) return;
             phase = "starting";
+            noteStartupStep("plan");
             GatewayServer candidate = null;
             boolean published = false;
             try {
                 candidate = createGatewayServer(this);
                 if (disposed || !isGatewayEnabled(this)) return;
+                noteStartupStep("bind");
                 candidate.start();
                 if (!candidate.isAlive()) throw new IllegalStateException("listener not alive");
                 synchronized (lifecycle) {
                     if (disposed || !isGatewayEnabled(this)) return;
                     server = candidate;
                     published = true;
-                    RUNNING = false; // Only the identity probe establishes health.
+                    running = false; // Verified immediately below by identity probe.
                     phase = "awaitingProbe";
+                    noteStartupStep("");
                     errorType = "";
                 }
                 recoveryPolicy.startSucceeded();
                 if (!disposed && isGatewayEnabled(this)) {
                     KeepAliveScheduler.schedule(this);
-                    scheduleFollowup(2000L);
+                    // Run immediate identity probe so UI never sees a 2-second false "stopped" gap.
+                    long begin = android.os.SystemClock.elapsedRealtime();
+                    int listenPort = candidate.getListeningPort() > 0 ? candidate.getListeningPort() : effectivePort(this);
+                    HealthProbe.Result immediate = HealthProbe.probe(listenPort, candidate.healthInstanceId());
+                    lastProbeMs = android.os.SystemClock.elapsedRealtime() - begin;
+                    lastProbeAt = System.currentTimeMillis();
+                    lastCode = immediate.code;
+                    errorType = immediate.error;
+                    lastEngineProbeCode = immediate.code;
+                    lastEngineError = immediate.error == null ? "" : immediate.error;
+                    if (immediate.ok && !disposed && isGatewayEnabled(this)) {
+                        KeepAliveScheduler.recordCheck(this, true, immediate.code);
+                        synchronized (lifecycle) {
+                            if (!disposed && isGatewayEnabled(this) && server == candidate) {
+                                recoveryPolicy.probeSucceeded();
+                                failures = 0;
+                                phase = "healthy";
+                                lastEnginePhase = "healthy";
+                                lastEngineError = "";
+                                running = candidate.isAlive();
+                                shouldNotify = true;
+                            }
+                        }
+                    } else if (!disposed && isGatewayEnabled(this)) {
+                        boolean conflict = "IdentityMismatch".equals(immediate.error)
+                                || ("HttpStatus".equals(immediate.error) && (immediate.code == 401 || immediate.code == 403 || immediate.code == 404));
+                        if (conflict) {
+                            phase = "portConflict";
+                            lastEnginePhase = "portConflict";
+                            shouldNotify = true;
+                        }
+                        scheduleFollowup(conflict ? 2000L : 300L);
+                    }
                 }
             } catch (Throwable t) {
                 if (!disposed) {
-                    RUNNING = false;
+                    running = false;
                     phase = "startFailed";
-                    errorType = t.getClass().getSimpleName();
+                    lastEnginePhase = "startFailed";
+                    noteStartupStep("");
+                    errorType = classifyError(t);
+                    lastEngineError = errorType;
+                    shouldNotify = true;
                     long delay = recoveryPolicy.startFailed(android.os.SystemClock.elapsedRealtime());
                     Log.w("Magpie", "Gateway start failed: " + errorType + "; retry in " + delay + "ms");
                     scheduleFollowup(delay);
@@ -348,6 +580,20 @@ public class GatewayService extends Service {
                     try { candidate.stop(); } catch (Throwable t) { Log.w("Magpie", "Candidate stop: " + t.getClass().getSimpleName()); }
                 }
             }
+        }
+        if (shouldNotify) notifyStateChanged();
+    }
+
+    private void scheduleManualFollowup() {
+        java.util.concurrent.ScheduledExecutorService w = worker;
+        if (disposed || w == null || !manualFollowupQueued.compareAndSet(false, true)) return;
+        try {
+            w.execute(() -> {
+                manualFollowupQueued.set(false);
+                enqueue("manual");
+            });
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            manualFollowupQueued.set(false);
         }
     }
 
@@ -422,7 +668,7 @@ public class GatewayService extends Service {
 
             Notification notification = builder
                 .setContentTitle("⚡ All In 网关运行中")
-                .setContentText("监听: " + ip + ":3425 | 隐私脱敏已就绪")
+                .setContentText("监听: " + ip + ":" + effectivePort(this) + " | 隐私脱敏已就绪")
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentIntent(pendingIntent)
                 .build();
@@ -485,14 +731,16 @@ public class GatewayService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (!foreground) { stopSelf(); return START_NOT_STICKY; }
+        if (!foreground) { notifyStateChanged(); stopSelf(); return START_NOT_STICKY; }
         if (!isGatewayEnabled(this)) {
             KeepAliveScheduler.cancel(this);
             stopSelf();
             return START_NOT_STICKY;
         }
         KeepAliveScheduler.schedule(this);
-        enqueue("start");
+        boolean manual = intent != null && intent.getBooleanExtra(EXTRA_MANUAL_START, false);
+        if (manual && checkQueued.get()) scheduleManualFollowup();
+        else enqueue(manual ? "manual" : "start");
         return START_STICKY;
     }
 
@@ -508,8 +756,9 @@ public class GatewayService extends Service {
         return new AccountTransferPlan.Backend() {
             public byte[] readConfig() throws Exception {
                 synchronized(ENGINE_SERIAL) {
+                    GatewayService owner=current;
                     if(PENDING_STOPS.get()!=0)throw new java.io.IOException("网关正在停止，请稍后再试");
-                    GatewayService owner=current;GatewayServer own=owner==null?null:owner.server;
+                    GatewayServer own=owner==null?null:owner.server;
                     if(own!=null)return own.accountTransferSnapshot();
                     if(isGatewayEnabled(app))throw new java.io.IOException("网关尚未就绪，请稍后再试");
                     return BackupFiles.readFile(new java.io.File(app.getFilesDir(),"config.json"),AccountTransferCodec.MAX_BYTES);
@@ -517,8 +766,9 @@ public class GatewayService extends Service {
             }
             public byte[] export(byte[] expectedHash,java.util.Set<Integer> selected,long now) throws Exception {
                 synchronized(ENGINE_SERIAL) {
+                    GatewayService owner=current;
                     if(PENDING_STOPS.get()!=0)throw AccountTransferCodec.invalid("网关正在停止，请稍后重新导出");
-                    GatewayService owner=current;GatewayServer own=owner==null?null:owner.server;
+                    GatewayServer own=owner==null?null:owner.server;
                     if(own!=null)return own.exportAccountTransfer(expectedHash,selected,now);
                     if(isGatewayEnabled(app))throw AccountTransferCodec.invalid("网关尚未就绪，请稍后重新导出");
                     byte[] bytes=readConfig();
@@ -534,8 +784,9 @@ public class GatewayService extends Service {
             public com.gaeul.allin.json.JSONObject commit(byte[] expectedHash,AccountTransferCodec.Document document,
                     java.util.Set<Integer> selected,boolean updates,long now) throws Exception {
                 synchronized(ENGINE_SERIAL) {
+                    GatewayService owner=current;
                     if(PENDING_STOPS.get()!=0)throw new java.io.IOException("网关正在停止，请稍后重新预览");
-                    GatewayService owner=current;GatewayServer own=owner==null?null:owner.server;
+                    GatewayServer own=owner==null?null:owner.server;
                     if(own!=null)return own.commitAccountTransfer(expectedHash,document,selected,updates,now);
                     if(isGatewayEnabled(app))throw new java.io.IOException("网关尚未就绪，请稍后重新预览");
                     java.io.File file=new java.io.File(app.getFilesDir(),"config.json");
@@ -563,8 +814,8 @@ public class GatewayService extends Service {
              */
             public byte[] readConfig() throws Exception {
                 synchronized (ENGINE_SERIAL) {
-                    if (PENDING_STOPS.get() != 0) throw new IllegalStateException("gateway stopping");
                     GatewayService s = current;
+                    if (PENDING_STOPS.get() != 0) throw new IllegalStateException("gateway stopping");
                     GatewayServer own = s == null ? null : s.server;
                     return own != null ? own.backupDurableConfig() : BackupFiles.readFile(
                             new java.io.File(app.getFilesDir(), "config.json"), EncryptedConfigBackup.MAX_CONFIG_BYTES);
@@ -585,13 +836,13 @@ public class GatewayService extends Service {
             }
             public void restoreIfUnchanged(byte[] hash, byte[] replacement, byte[] rollback) throws Exception {
                 synchronized (ENGINE_SERIAL) {
+                    final GatewayService owner = current;
                     if (PENDING_STOPS.get() != 0) throw new IllegalStateException("gateway stopping");
                     com.gaeul.allin.json.JSONObject restoreConfig = EncryptedConfigBackup.validateConfig(replacement);
                     Object restoreNetwork = restoreConfig.opt("network");
                     if (restoreConfig.has("network") && !(restoreNetwork instanceof com.gaeul.allin.json.JSONObject))
                         throw new IllegalArgumentException("network config");
                     NetworkPolicy.parse((com.gaeul.allin.json.JSONObject) restoreNetwork);
-                    final GatewayService owner = current;
                     final boolean enabled = isGatewayEnabled(app);
                     if (enabled && (owner == null || owner.disposed)) throw new IllegalStateException("gateway unavailable");
                     final java.io.File config = new java.io.File(app.getFilesDir(), "config.json");
@@ -603,7 +854,7 @@ public class GatewayService extends Service {
                         public void retireAndStop() throws Exception {
                             if (owner == null) return;
                             GatewayServer own;
-                            synchronized (owner.lifecycle) { own = owner.server; if (own != null) own.retireForRestore(); RUNNING = false; owner.phase = "restoring"; }
+                            synchronized (owner.lifecycle) { own = owner.server; if (own != null) own.retireForRestore(); owner.running = false; owner.phase = "restoring"; }
                             if (own != null) {
                                 try { own.stop(); }
                                 catch (Throwable failure) { owner.backupStopUncertain = true; throw new IllegalStateException("gateway stop failed", failure); }
@@ -611,15 +862,22 @@ public class GatewayService extends Service {
                             }
                         }
                         public void restart() throws Exception {
-                            if (!enabled) return;
-                            if (owner.disposed || current != owner || !isGatewayEnabled(app)) throw new IllegalStateException("gateway lifecycle changed");
+                            // An in-flight restore can commit after this service instance is stopped.
+                            // The next instance reads the newly durable config after ENGINE_SERIAL is released.
+                            if (!enabled || owner.disposed || current != owner || !isGatewayEnabled(app)) return;
                             GatewayServer candidate = createGatewayServer(owner);
                             boolean published = false;
                             synchronized (owner.lifecycle) { owner.server = candidate; }
                             try {
+                                if (owner.disposed) return;
                                 candidate.start();
                                 if (!candidate.isAlive()) throw new IllegalStateException("gateway failed to start");
-                                synchronized (owner.lifecycle) { owner.server = candidate; RUNNING = false; owner.phase = "awaitingProbe"; published = true; }
+                                synchronized (owner.lifecycle) {
+                                    if (owner.disposed) return;
+                                    owner.running = false;
+                                    owner.phase = "awaitingProbe";
+                                    published = true;
+                                }
                                 owner.scheduleFollowup(2000L);
                             } finally {
                                 if (!published) {
@@ -636,7 +894,7 @@ public class GatewayService extends Service {
                     } catch (Exception failure) {
                         if (owner != null) {
                             synchronized (owner.lifecycle) {
-                                RUNNING = false;
+                                owner.running = false;
                                 owner.phase = "restoreFailed";
                                 owner.errorType = failure.getClass().getSimpleName();
                             }
@@ -650,28 +908,13 @@ public class GatewayService extends Service {
     }
 
     @Override public void onDestroy() {
-        final GatewayServer toStop;
+        // Publish the stop before detaching current. A new service or disk transaction
+        // must wait for any engine work already holding the monitor to finish.
+        PENDING_STOPS.incrementAndGet();
+        disposed = true;
+        if (current == this) current = null;
+        new Thread(this::stopEngineAfterDestroy, "gateway-stop").start();
         if (backgroundKeepAlive != null) backgroundKeepAlive.close();
-        synchronized (ENGINE_SERIAL) {
-            disposed = true;
-            if (worker != null) worker.shutdownNow();
-            synchronized (lifecycle) {
-                if (current == this) current = null;
-                RUNNING = false;
-                toStop = server;
-                if (toStop != null) PENDING_STOPS.incrementAndGet();
-                server = null;
-            }
-        }
-        if (toStop != null) {
-            new Thread(new Runnable() { public void run() {
-                synchronized (ENGINE_SERIAL) {
-                    try { toStop.stop(); } catch (Throwable t) {
-                        Log.w("Magpie", "Gateway stop: " + t.getClass().getSimpleName());
-                    } finally { PENDING_STOPS.decrementAndGet(); }
-                }
-            } }, "gateway-stop").start();
-        }
         TYPED_FOREGROUND_OK = false;
         FOREGROUND_TYPE_MASK = 0;
         foreground = false;
@@ -679,7 +922,32 @@ public class GatewayService extends Service {
         try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Throwable ignored) { }
         try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) { }
         if (!isGatewayEnabled(this)) KeepAliveScheduler.cancel(this);
+        notifyStateChanged();
         super.onDestroy();
+    }
+
+    private void stopEngineAfterDestroy() {
+        boolean wakeNext = false;
+        synchronized (ENGINE_SERIAL) {
+            try {
+                if (worker != null) worker.shutdownNow();
+                GatewayServer toStop;
+                synchronized (lifecycle) {
+                    toStop = server;
+                    server = null;
+                    running = false;
+                }
+                if (toStop != null) toStop.stop();
+            } catch (Throwable failure) {
+                Log.w("Magpie", "Gateway stop: " + failure.getClass().getSimpleName());
+            } finally {
+                wakeNext = PENDING_STOPS.decrementAndGet() == 0;
+            }
+        }
+        if (wakeNext) {
+            GatewayService next = current;
+            if (next != null && !next.disposed && isGatewayEnabled(next)) next.enqueue("manual");
+        }
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }

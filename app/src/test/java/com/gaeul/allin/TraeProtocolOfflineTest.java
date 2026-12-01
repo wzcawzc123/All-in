@@ -260,6 +260,62 @@ public class TraeProtocolOfflineTest {
   for(String prose:new String[]{"Claude wraps its calls in <function_calls> tags; each one is an <invoke> block.","Use `<function_calls><invoke name=\"bash\"><parameter name=\"command\">ls</parameter></invoke></function_calls>` to call it.","Example:\n```xml\n<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>\n</function_calls>\n```\nThat is the format.","Qwen writes `<function=bash>` and then its parameters.","The <invoke name=\"bash\"> tag names a tool, and the call ends later.","a < b and c > d, <function_calls without a close"})
     for(int size:new int[]{0,1,3,8}){JSONObject r=readText(xmlTools,prose,size);check(r.getString("text").equals(prose)&&r.getJSONArray("calls").length()==0&&r.isNull("error"),"prose that mentions the tags stays text: "+r);}
 
+  // DeepSeek DSML textual tool calls (fullwidth and ASCII pipe), plus prose/code-block safety.
+  String dsmlFull="<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"bash\">\n<｜DSML｜parameter name=\"command\" string=\"true\">[1, 2]</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"compress\">\n<｜DSML｜parameter name=\"content\" string=\"false\">[{\"endId\":\"e1\"}]</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>";
+  String dsmlAscii="<|DSML|function_calls><|DSML|invoke name=\"bash\"><|DSML|parameter name=\"command\" string=\"true\">echo ok</|DSML|parameter></|DSML|invoke></|DSML|function_calls>";
+  String dsmlZeroArg="<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\"></｜DSML｜invoke></｜DSML｜function_calls>";
+  for(int size:new int[]{0,1,2,3,5,13}){
+    JSONObject rf=readText(xmlTools,"查询中。\n"+dsmlFull+"\n",size);
+    check(rf.isNull("error")&&rf.getString("text").equals("查询中。\n")&&rf.getJSONArray("calls").length()==2,"DSML fullwidth multi-call at size "+size+": "+rf);
+    check(rf.getJSONArray("calls").getJSONArray(0).getString(0).equals("bash")&&rf.getJSONArray("calls").getJSONArray(0).getJSONObject(1).getString("command").equals("[1, 2]"),"DSML string=true preserved");
+    check(rf.getJSONArray("calls").getJSONArray(1).getString(0).equals("compress")&&rf.getJSONArray("calls").getJSONArray(1).getJSONObject(1).getJSONArray("content").getJSONObject(0).getString("endId").equals("e1"),"DSML string=false parsed JSON");
+    JSONObject ra=readText(xmlTools,dsmlAscii,size);
+    check(ra.isNull("error")&&ra.getString("text").isEmpty()&&ra.getJSONArray("calls").length()==1&&ra.getJSONArray("calls").getJSONArray(0).getJSONObject(1).getString("command").equals("echo ok"),"DSML ASCII call at size "+size+": "+ra);
+    JSONObject rz=readText(xmlTools,dsmlZeroArg,size);
+    check(rz.isNull("error")&&rz.getString("text").isEmpty()&&rz.getJSONArray("calls").length()==1&&rz.getJSONArray("calls").getJSONArray(0).getJSONObject(1).length()==0,"DSML zero-arg invoke at size "+size+": "+rz);
+    JSONObject ru=readText(xmlTools,"<｜DSML｜function_calls><｜DSML｜invoke name=\"undeclared_tool\"><｜DSML｜parameter name=\"x\" string=\"true\">1</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>",size);
+    check(ru.isNull("error")&&ru.getJSONArray("calls").length()==0&&ru.getString("text").contains("undeclared_tool"),"DSML undeclared stays text: "+ru);
+    JSONObject rnone=readText(new JSONArray(),dsmlFull,size);
+    check(rnone.isNull("error")&&rnone.getJSONArray("calls").length()==0&&rnone.getString("text").equals(dsmlFull),"DSML with no tools stays text: "+rnone);
+  }
+  for(String dsmlCut:new String[]{"<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\"><｜DSML｜parameter name=\"command\" string=\"true\">ls -","<|DSML|invoke name=\"bash\"><|DSML|parameter name=\"command\">ls"}){
+    JSONObject rc=readText(xmlTools,"Wait.\n"+dsmlCut,3);
+    check(!rc.isNull("error")&&rc.getString("error").contains("cut short")&&rc.getJSONArray("calls").length()==0,"cut-short DSML call fails closed: "+rc);
+  }
+  for(String safeProse:new String[]{
+    "示例：`<|DSML|function_calls>` 和 `<｜DSML｜function_calls>`",
+    "```\n<|DSML|function_calls>\n<|DSML|invoke name=\"bash\"></|DSML|invoke>\n</|DSML|function_calls>\n```",
+    "原始标签 <tool_call> 和 </tool_call> 用于工具说明。",
+    "代码块里的 `<tool_call>` 和 `</tool_call>` 示例。",
+    "单独闭合标签 </tool_call> 不应断流。"
+  }){
+    for(int size:new int[]{0,1,3,7}){
+      JSONObject rp=readText(xmlTools,safeProse,size);
+      check(rp.isNull("error")&&rp.getString("text").equals(safeProse)&&rp.getJSONArray("calls").length()==0,"safe prose stays text at size "+size+": "+rp);
+    }
+  }
+
+  // Native tool call resilience: empty arguments normalized to {} and unambiguous case normalization.
+  {
+    TraeProtocol.Decoder emptyNative=new TraeProtocol.Decoder(xmlTools,"m");
+    emptyNative.accept("output","{\"tool_calls\":[{\"id\":\"call_zero\",\"function\":{\"name\":\"Bash\",\"arguments\":\"\"}}]}");
+    List<JSONObject> fin=emptyNative.accept("done","{}");
+    JSONObject fn=fin.get(0).getJSONArray("choices").getJSONObject(0).getJSONObject("delta").getJSONArray("tool_calls").getJSONObject(0).getJSONObject("function");
+    check("bash".equals(fn.getString("name"))&&"{}".equals(fn.getString("arguments")),"native empty args and case normalization: "+fn);
+  }
+
+  // Standard OpenAI Agent request fields accepted cleanly without 400.
+  {
+    JSONObject compat=new JSONObject("{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":true,\"continuous_usage_stats\":false},\"messages\":[{\"role\":\"user\",\"name\":\"eta_user\",\"content\":\"go\"},{\"role\":\"assistant\",\"content\":null,\"refusal\":null,\"annotations\":[],\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"name\":\"run\",\"content\":\"done\"}]}").put("tools",tools);
+    JSONObject wire=TraeProtocol.request(compat,"chat","m",100,"s",true,null);
+    JSONObject histCall=wire.getJSONArray("messages").getJSONObject(1).getJSONArray("tool_calls").getJSONObject(0);
+    check(!histCall.has("index")&&"{}".equals(histCall.getJSONObject("function_call").getString("arguments")),"compat index dropped and empty historical args normalized: "+histCall);
+    JSONObject badRefusal=new JSONObject(compat.toString());badRefusal.getJSONArray("messages").getJSONObject(1).put("refusal","denied");
+    fails(()->TraeProtocol.request(badRefusal,"chat","m",100,"s",true,null));
+    JSONObject badIdx=new JSONObject(compat.toString());badIdx.getJSONArray("messages").getJSONObject(1).getJSONArray("tool_calls").getJSONObject(0).put("index",-1);
+    fails(()->TraeProtocol.request(badIdx,"chat","m",100,"s",true,null));
+  }
+
   System.out.println("TraeProtocolOfflineTest OK");
  }
 }

@@ -488,10 +488,12 @@ public final class CatPawToolBridge {
             JSONArray retryMessages = new JSONArray(prepared.toString());
             retryMessages.put(new JSONObject().put("role", "assistant").put("content", response.optString("text", "")));
             retryMessages.put(new JSONObject().put("role", "user").put("content", forcedRetryMessage(selected)));
+            JSONObject firstUsage=response.optJSONObject("usage");
             response = transport == null
                     ? CatPawAuth.chatWithCatalogMetadata(token, model, retryMessages, modelType)
                     : CatPawAuth.chatWithCatalogMetadata(token, model, retryMessages, modelType, transport);
             requireCompleteToolTurn(response, tools, selected);
+            response.put("usage",CatPawUsage.bothTurns(firstUsage,response.optJSONObject("usage")));
             calls = parse(response.optString("text", ""), tools, toolChoice);
             if (calls.length() == 0) throw new CatPawAuth.Failure(502, null, true);
         }
@@ -516,6 +518,8 @@ public final class CatPawToolBridge {
             appendChunk(out, model, id, created, delta, null);
         }
         appendChunk(out, model, id, created, new JSONObject(), calls != null && calls.length() > 0 ? "tool_calls" : "stop");
+        JSONObject usage=response.optJSONObject("usage");
+        if(usage!=null)out.append("data: ").append(CatPawUsage.chunk(id,created,model,usage)).append("\n\n");
         return out.append("data: [DONE]\n\n").toString();
     }
 

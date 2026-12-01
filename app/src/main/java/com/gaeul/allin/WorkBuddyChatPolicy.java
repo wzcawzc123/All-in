@@ -55,6 +55,7 @@ public final class WorkBuddyChatPolicy {
             return new SseRestorer(upstreamToClient).feed(response,true);
         }
         public SseRestorer newSseRestorer() { return new SseRestorer(upstreamToClient); }
+        SseRestorer newSseRestorer(java.util.function.Consumer<String> observer) {return new SseRestorer(upstreamToClient,observer);}
         public String restoreResponse(String contentType,String response) {
             String type=contentType==null?"":contentType.toLowerCase(Locale.ROOT);
             if(type.contains("text/event-stream"))return restoreSseResponse(response);
@@ -68,16 +69,18 @@ public final class WorkBuddyChatPolicy {
         private final Map<String,String> names;
         private final StringBuilder pending=new StringBuilder();
         private boolean finished;
-        private SseRestorer(Map<String,String> names){this.names=names;}
+        private final java.util.function.Consumer<String> observer;
+        private SseRestorer(Map<String,String> names){this(names,null);}
+        private SseRestorer(Map<String,String> names,java.util.function.Consumer<String> observer){this.names=names;this.observer=observer;}
         public synchronized String feed(String chunk,boolean endOfInput) {
             if(finished)throw new IllegalStateException("SSE restorer is already finished");
-            if(names.isEmpty()) { if(endOfInput)finished=true; return chunk==null?"":chunk; }
+            if(names.isEmpty() && observer==null) { if(endOfInput)finished=true; return chunk==null?"":chunk; }
             if(chunk!=null)pending.append(chunk);
             StringBuilder ready=new StringBuilder(); int consumed=0;
-            while(true){int end=eventEnd(pending,consumed);if(end<0)break;ready.append(restoreSseEvent(pending.substring(consumed,end),names));consumed=end;}
+            while(true){int end=eventEnd(pending,consumed);if(end<0)break;ready.append(restoreSseEvent(pending.substring(consumed,end),names,observer));consumed=end;}
             if(consumed>0)pending.delete(0,consumed);
             if(pending.length()>MAX_SSE_EVENT_CHARS)throw new IllegalArgumentException("WorkBuddy SSE event exceeds compatibility limit");
-            if(endOfInput){if(pending.length()>0)ready.append(restoreSseEvent(pending.toString(),names));pending.setLength(0);finished=true;}
+            if(endOfInput){if(pending.length()>0)ready.append(restoreSseEvent(pending.toString(),names,null));pending.setLength(0);finished=true;}
             return ready.toString();
         }
     }
@@ -195,6 +198,6 @@ public final class WorkBuddyChatPolicy {
 
     private static boolean restoreNames(JSONObject response,Map<String,String> names){boolean changed=false;JSONArray choices=response.optJSONArray("choices");for(int i=0;choices!=null&&i<choices.length();i++){JSONObject c=choices.optJSONObject(i);if(c!=null){changed|=restoreCalls(c.optJSONObject("message"),names);changed|=restoreCalls(c.optJSONObject("delta"),names);}}return changed;}
     private static boolean restoreCalls(JSONObject message,Map<String,String> names){boolean changed=false;JSONArray calls=message==null?null:message.optJSONArray("tool_calls");for(int i=0;calls!=null&&i<calls.length();i++){JSONObject c=calls.optJSONObject(i),fn=c==null?null:c.optJSONObject("function");if(fn!=null){String original=names.get(fn.optString("name",""));if(original!=null){fn.put("name",original);changed=true;}}}return changed;}
-    private static String restoreSseEvent(String raw,Map<String,String> names){String[] lines=raw.split("\n",-1);StringBuilder data=new StringBuilder();for(String line:lines){String clean=line.endsWith("\r")?line.substring(0,line.length()-1):line;if(!clean.startsWith("data:"))continue;if(data.length()>0)data.append('\n');String v=clean.substring(5);if(v.startsWith(" "))v=v.substring(1);data.append(v);}if(data.length()==0||"[DONE]".contentEquals(data))return raw;try{JSONObject parsed=new JSONObject(data.toString());if(!restoreNames(parsed,names))return raw;StringBuilder out=new StringBuilder(raw.length()+16);boolean wrote=false;for(int i=0;i<lines.length;i++){String line=lines[i],clean=line.endsWith("\r")?line.substring(0,line.length()-1):line;if(clean.startsWith("data:")){if(!wrote){out.append("data: ").append(parsed.toString());wrote=true;}}else out.append(clean);if(i<lines.length-1)out.append('\n');}return out.toString();}catch(Exception ignored){return raw;}}
+    private static String restoreSseEvent(String raw,Map<String,String> names,java.util.function.Consumer<String> observer){String[] lines=raw.split("\n",-1);StringBuilder data=new StringBuilder();for(String line:lines){String clean=line.endsWith("\r")?line.substring(0,line.length()-1):line;if(!clean.startsWith("data:"))continue;if(data.length()>0)data.append('\n');String v=clean.substring(5);if(v.startsWith(" "))v=v.substring(1);data.append(v);}if(data.length()==0)return raw;if(observer!=null)observer.accept(data.toString());if(names.isEmpty()||"[DONE]".contentEquals(data))return raw;try{JSONObject parsed=new JSONObject(data.toString());if(!restoreNames(parsed,names))return raw;StringBuilder out=new StringBuilder(raw.length()+16);boolean wrote=false;for(int i=0;i<lines.length;i++){String line=lines[i],clean=line.endsWith("\r")?line.substring(0,line.length()-1):line;if(clean.startsWith("data:")){if(!wrote){out.append("data: ").append(parsed.toString());wrote=true;}}else out.append(clean);if(i<lines.length-1)out.append('\n');}return out.toString();}catch(Exception ignored){return raw;}}
     private static int eventEnd(CharSequence s,int start){for(int i=start;i<s.length();i++){if(s.charAt(i)!='\n')continue;boolean blank=i==start||(i==start+1&&s.charAt(start)=='\r');if(blank)return i+1;start=i+1;}return -1;}
 }

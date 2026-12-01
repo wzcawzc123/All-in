@@ -40,7 +40,7 @@ public final class TraeGatewayHttpTest {
                 for(String line:header.split("\r\n")) if(line.toLowerCase(Locale.ROOT).startsWith("content-length:"))len=Integer.parseInt(line.substring(15).trim());
                 byte[] data=new byte[len]; int pos=0,n; while(pos<len && (n=in.read(data,pos,len-pos))!=-1)pos+=n; if(pos!=len)throw new EOFException();
                 body=new String(data,StandardCharsets.UTF_8); int index=count.incrementAndGet(); seen.add(body); seenHeaders.add(header); String m=mode;
-                boolean failing=failing(), wrong=m.equals("wrong4001")||m.equals("wrong4008"), sseWrong=m.equals("sse4001")||m.equals("sse1005")||m.equals("sseusage4001");
+                boolean failing=failing(), wrong=m.equals("wrong4001")||m.equals("wrong4008")||m.equals("mixed1005_4001"), sseWrong=m.equals("sse4001")||m.equals("sse1005")||m.equals("sseusage4001");
                 // A failure the plugin reads by the code Trae named rather than by the status that carried
                 // it: jw = the answer asks another candidate, jn = it is final. The status is in the name.
                 int named=0; Integer namedStatus=null;
@@ -54,7 +54,7 @@ public final class TraeGatewayHttpTest {
                 int status=namedReply?namedStatus.intValue():wrong&&failing?400:m.equals("401")?401:m.equals("400")?400:200;
                 boolean json=namedReply||(wrong&&failing)||m.equals("json")||status!=200;
                 String text=namedReply?(named>0?"{\"error\":{\"code\":"+named+",\"message\":\"synthetic function\"}}":"{\"error\":{\"message\":\"quota exceeded\"}}")
-                        :wrong&&failing?"{\"error\":{\"code\":"+(m.equals("wrong4001")?4001:4008)+",\"message\":\"synthetic function\"}}"
+                        :wrong&&failing?"{\"error\":{\"code\":"+(m.equals("wrong4001")?4001:m.equals("mixed1005_4001")?(failFirst==0?4001:1005):4008)+",\"message\":\"synthetic function\"}}"
                         :m.equals("sseusage4001")?(failing?"event: token_usage\ndata: {\"input_tokens\":111,\"output_tokens\":7}\n\nevent: error\ndata: {\"code\":4001,\"message\":\"synthetic function\"}\n\n":"event: output\ndata: {\"content\":\"hello\"}\n\nevent: done\ndata: {}\n\n")
                         :sseWrong&&failing?"event: error\ndata: {\"code\":"+(m.equals("sse4001")?4001:1005)+",\"message\":\"synthetic function\"}\n\n"
                         :m.equals("late4001")?"event: output\ndata: {\"content\":\"partial\"}\n\nevent: error\ndata: {\"code\":4001,\"message\":\"synthetic function\"}\n\n"
@@ -142,7 +142,7 @@ public final class TraeGatewayHttpTest {
         int invalidBefore=u.count.get();Result invalidEffort=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false).put("reasoning_effort",7));
         check(invalidEffort.status==400&&u.count.get()==invalidBefore,"invalid effort type stays local");
         u.mode="hold";u.wrote=new CountDownLatch(1);u.release=new CountDownLatch(1);
-        HttpURLConnection c=(HttpURLConnection)new URL("http://127.0.0.1:"+g.getListeningPort()+"/v1/chat/completions").openConnection();c.setReadTimeout(5000);c.setRequestProperty("Authorization","Bearer "+AUTH);c.setRequestProperty("Content-Type","application/json");c.setDoOutput(true);try(OutputStream o=c.getOutputStream()){o.write(bytes(chat("trae-cn/fixture",true).toString()));}check(c.getResponseCode()==200,"stream status");byte[] first=new byte[2048];int n;ByteArrayOutputStream early=new ByteArrayOutputStream();while(!early.toString("UTF-8").contains("hello")){n=c.getInputStream().read(first);check(n>0,"stream ended before content");early.write(first,0,n);check(early.size()<65536,"stream prefix bounded");}check(u.release.getCount()==1,"stream before upstream terminal");u.release.countDown();ByteArrayOutputStream rest=new ByteArrayOutputStream();while((n=c.getInputStream().read(first))!=-1)rest.write(first,0,n);check(rest.toString("UTF-8").contains("[DONE]"),"stream terminal");c.disconnect();u.mode="ok";
+        HttpURLConnection c=(HttpURLConnection)new URL("http://127.0.0.1:"+g.getListeningPort()+"/v1/chat/completions").openConnection();c.setReadTimeout(5000);c.setRequestProperty("Authorization","Bearer "+AUTH);c.setRequestProperty("Content-Type","application/json");c.setDoOutput(true);try(OutputStream o=c.getOutputStream()){o.write(bytes(chat("trae-cn/fixture",true).toString()));}check(c.getResponseCode()==200,"stream status");check("close".equalsIgnoreCase(c.getHeaderField("Connection")),"SSE response must close connection cleanly: "+c.getHeaderField("Connection"));byte[] first=new byte[2048];int n;ByteArrayOutputStream early=new ByteArrayOutputStream();while(!early.toString("UTF-8").contains("hello")){n=c.getInputStream().read(first);check(n>0,"stream ended before content");early.write(first,0,n);check(early.size()<65536,"stream prefix bounded");}check(u.release.getCount()==1,"stream before upstream terminal");u.release.countDown();ByteArrayOutputStream rest=new ByteArrayOutputStream();while((n=c.getInputStream().read(first))!=-1)rest.write(first,0,n);check(rest.toString("UTF-8").contains("[DONE]"),"stream terminal");c.disconnect();u.mode="ok";
         JSONObject image=chat("trae-cn/fixture",false);image.getJSONArray("messages").getJSONObject(0).put("content",new JSONArray().put(new JSONObject().put("type","image_url").put("image_url",new JSONObject().put("url","data:image/png;base64,YWJj"))));r=post(g,"/v1/chat/completions",image);check(r.status==200,"image status");String raw=u.body;check(raw.contains("YWJj"),"image bytes retained");JSONObject captured=new JSONObject(raw); String imageUrl=captured.getJSONArray("messages").getJSONObject(0).getJSONArray("content").getJSONObject(0).getJSONObject("image_url").getString("url");byte[] decoded=Base64.getDecoder().decode(imageUrl.substring(imageUrl.indexOf(',')+1));check(Arrays.equals(MessageDigest.getInstance("SHA-256").digest(decoded),MessageDigest.getInstance("SHA-256").digest(bytes("abc"))),"image hash");
         JSONObject unsupported=chat("trae-cn/fixture",false).put("response_format",new JSONObject().put("type","json_schema"));int before=u.count.get();r=post(g,"/v1/chat/completions",unsupported);check(r.status>=400&&u.count.get()==before,"unsupported parameter local");
         JSONObject badImage=chat("trae-cn/fixture",false);badImage.getJSONArray("messages").getJSONObject(0).put("content",new JSONArray().put(new JSONObject().put("type","image_url").put("image_url",new JSONObject().put("url","file:///invalid.png"))));before=u.count.get();r=post(g,"/v1/chat/completions",badImage);check(r.status>=400&&u.count.get()==before,"unsupported image local");
@@ -458,6 +458,7 @@ public final class TraeGatewayHttpTest {
             String auth2=identity(u.seenHeaders.get(seenStart+1));
             String lower=auth.toLowerCase(Locale.ROOT);
             check(lower.contains("authorization:")&&lower.contains("x-uid:")&&lower.contains("x-ide-token:")&&auth.equals(auth2),"the same account across candidates");
+            check(u.seenHeaders.get(seenStart).toLowerCase(Locale.ROOT).contains("connection: close"),"Trae inference disables stale keep-alive reuse");
             u.failFirst=4;before=u.count.get();seenStart=u.seen.size();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
             check(r.status==200&&u.count.get()==before+5,"every candidate once, then the answer: "+(u.count.get()-before));
@@ -484,10 +485,16 @@ public final class TraeGatewayHttpTest {
             u.mode="ok";u.failFirst=0;before=u.count.get();
             check(post(g,"/v1/chat/completions",chat("trae-cn/fixture",false)).status==200&&u.count.get()==before+1,"a rejected first event leaves no cooldown");
             // A rejected candidate's tokens are never counted: only the function that answered books usage.
+            int rowsBeforeUsageTest=UsageLedger.summary(1,"model").getInt("rows");
             u.mode="sseusage4001";u.failFirst=1;before=u.count.get();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",true));
             check(r.status==200&&r.body.contains("[DONE]")&&u.count.get()==before+2,"a used candidate is retried once");
-            JSONArray recent=UsageLedger.summary(1,"model").getJSONArray("recent");
+            JSONObject sumAfterUsageTest=UsageLedger.summary(1,"model");
+            for(int wait=0;wait<200 && sumAfterUsageTest.getInt("rows")<=rowsBeforeUsageTest;wait++) {
+                Thread.sleep(10);
+                sumAfterUsageTest=UsageLedger.summary(1,"model");
+            }
+            JSONArray recent=sumAfterUsageTest.getJSONArray("recent");
             for(int i=0;i<recent.length();i++) { JSONObject row=recent.getJSONObject(i); check(!(row.optInt("in",-1)==111||row.optInt("out",-1)==7),"a rejected candidate's tokens are not booked: "+row); }
             JSONObject booked=recent.getJSONObject(0);
             check("trae-cn".equals(booked.optString("prov"))&&booked.isNull("in")&&booked.isNull("out"),"an answer without usage is not given the rejected candidate's: "+booked);
@@ -501,6 +508,10 @@ public final class TraeGatewayHttpTest {
             u.mode="sse4001";u.failFirst=5;before=u.count.get();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",true));
             check(r.status==400&&u.count.get()==before+5,"every candidate tried once, then 400: "+r.status+" "+(u.count.get()-before));
+            // 4x 1005 (rate/quota -> 429) followed by trailing 4001 on last candidate must keep 429, not mask as 400.
+            u.mode="mixed1005_4001";u.failFirst=5;before=u.count.get();
+            r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
+            check(r.status==429&&u.count.get()==before+5&&r.body.contains("1005"),"trailing 4001 must not mask earlier 1005 rate limit: "+r.status+" "+r.body);
             u.mode="ok";u.failFirst=0;
         }
         JSONObject guarded = config(fallback).put("guard", new JSONObject().put("enabled", true).put("maxOutputTokens", 32));

@@ -114,6 +114,22 @@ public final class TraeAuth {
             timeout.cancel(false);wire.close();if(ctx!=null)ctx.removeCleanup(close);permit.ticket.close();
         }
     }
+    static TraeSettlement.Reading sessionSettlement(JSONObject account,String session,RequestContext request,long budget) throws Exception {
+        if(request.isCancelled() || request.remainingMillis()<=budget || account.optString("token").isEmpty())return null;
+        try(RequestContext lookup=new RequestContext("trae-settlement",request.network,budget)) {
+            Runnable cancel=lookup::close;
+            request.onClose(cancel);
+            try {
+                String url="https://api5-normal.mchost.guru/api/v1/commercial/get_session_usage";
+                Map<String,String> headers=new LinkedHashMap<>();
+                headers.put("Content-Type","application/json");
+                headers.put("Authorization","Cloud-IDE-JWT "+account.optString("token"));
+                Response response=http(url,"POST",new JSONObject().put("session_id",session),headers,lookup.network,lookup);
+                return response.status==200?TraeSettlement.parse(response.json):null;
+            } finally {request.removeCleanup(cancel);}
+        }
+    }
+
     private static JSONObject deviceInfo(JSONObject a,String platform,String version) throws Exception {
         JSONObject d=new JSONObject(); d.put("DeviceID",a.optString("deviceId")); d.put("MachineID",a.optString("machineId")); d.put("PlatformCode",platform); d.put("DeviceType","PC"); d.put("DeviceName",""); d.put("DeviceModel",""); d.put("ClientVersion",version); d.put("DevicePublicKey",a.optString("devicePublicKey")); d.put("DeviceBrand",BRAND); d.put("DeviceCPU","AMD"); d.put("OSInfo","Windows"); d.put("OSVersion","10.0.22631"); return d;
     }

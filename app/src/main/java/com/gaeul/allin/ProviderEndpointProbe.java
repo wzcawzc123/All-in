@@ -52,6 +52,11 @@ public final class ProviderEndpointProbe {
             new Endpoint("auth", "认证服务", "https://api.trae.cn/trae/api/v3/oauth/ExchangeToken", "OPTIONS"),
             new Endpoint("api", "模型参数服务", "https://trae-api-cn.mchost.guru/api/ide/v1/get_detail_param", "OPTIONS"),
         });
+        catalog.put("doubao-work", new Endpoint[] {
+            new Endpoint("website", "网页入口", "https://www.doubao.com/chat/", "GET"),
+            new Endpoint("auth", "账号服务", "https://www.doubao.com/passport/account/info/v2/", "OPTIONS"),
+            new Endpoint("api", "对话服务", "https://www.doubao.com/chat/completion", "OPTIONS"),
+        });
         catalog.put("catpaw", new Endpoint[] {
             new Endpoint("website", "网页入口", "https://catx.nocode.cn/", "GET"),
             new Endpoint("auth", "登录配置", "https://catx.nocode.cn/api/gateway/passport/login-config", "OPTIONS"),

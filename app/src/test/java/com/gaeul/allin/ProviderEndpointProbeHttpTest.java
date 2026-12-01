@@ -23,6 +23,7 @@ public final class ProviderEndpointProbeHttpTest {
         expected.put("raccoon", new String[]{"GET https://xiaohuanxiong.com/", "GET https://xiaohuanxiong.com/api/web/llm/v2/model_catalog", "OPTIONS https://xiaohuanxiong.com/api/web/llm/v2/chat/completions"});
         expected.put("workbuddy-ai", new String[]{"GET https://www.workbuddy.ai/profile/keys", "OPTIONS https://www.workbuddy.ai/v2/chat/completions"});
         expected.put("trae-cn", new String[]{"GET https://www.trae.cn/", "OPTIONS https://api.trae.cn/trae/api/v3/oauth/ExchangeToken", "OPTIONS https://trae-api-cn.mchost.guru/api/ide/v1/get_detail_param"});
+        expected.put("doubao-work", new String[]{"GET https://www.doubao.com/chat/", "OPTIONS https://www.doubao.com/passport/account/info/v2/", "OPTIONS https://www.doubao.com/chat/completion"});
         expected.put("catpaw", new String[]{"GET https://catx.nocode.cn/", "OPTIONS https://catx.nocode.cn/api/gateway/passport/login-config", "OPTIONS https://ai.catpaw.meituan.com/api/agent/conversation/turn"});
         expected.put("deepseek_web", new String[]{"GET https://chat.deepseek.com/sign_in", "OPTIONS https://chat.deepseek.com/api/v0/users/current", "OPTIONS https://chat.deepseek.com/api/v0/chat/completion"});
         expected.put("zcode", new String[]{"GET https://zcode.z.ai/", "OPTIONS https://zcode.z.ai/api/v1/oauth/cli/init", "OPTIONS https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages", "OPTIONS https://open.bigmodel.cn/api/coding/paas/v4/models", "OPTIONS https://api.z.ai/api/coding/paas/v4/models"});
@@ -40,7 +41,7 @@ public final class ProviderEndpointProbeHttpTest {
         expected.put("tencent", new String[]{"OPTIONS https://api.hunyuan.cloud.tencent.com/v1/models", "OPTIONS https://api.hunyuan.cloud.tencent.com/v1/chat/completions"});
         expected.put("loomy", new String[]{"GET https://loomyad.xunfei.cn/", "OPTIONS https://loomyad.xunfei.cn/api/v1/chat/completions"});
         String[] supported=ProviderEndpointProbe.supportedProviders();
-        check(supported.length==20 && new HashSet<>(Arrays.asList(supported)).equals(expected.keySet()), "fixed provider catalog");
+        check(supported.length==21 && new HashSet<>(Arrays.asList(supported)).equals(expected.keySet()), "fixed provider catalog");
         supported[0]="changed";
         check(ProviderEndpointProbe.supports("workbuddy") && !ProviderEndpointProbe.supports("changed"), "catalog defensive copy");
         check(!ProviderEndpointProbe.supports(null) && !ProviderEndpointProbe.supports("placeholder"), "no placeholder");

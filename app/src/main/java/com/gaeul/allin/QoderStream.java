@@ -609,31 +609,35 @@ public final class QoderStream {
     }
 
     public static JSONObject aggregate(Stream stream) throws Exception {
-        BufferedReader reader = new BoundedSseReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
+        BoundedSseReader reader = new BoundedSseReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
         StringBuilder text = new StringBuilder(), reasoning = new StringBuilder();
         JSONArray calls = new JSONArray();
         TreeMap<Integer,Call> assembled=new TreeMap<>();
         JSONObject first = null;
         String finish = null, line;
         int total = 0;
-        while ((line = reader.readLine()) != null) {
-            total += line.getBytes(StandardCharsets.UTF_8).length + 1;
-            if (total > AGGREGATE_LIMIT) throw new IOException("Qoder aggregate too large");
-            if (!line.startsWith("data: ") || line.equals("data: [DONE]")) continue;
-            JSONObject chunk = object(line.substring(6));
-            if (first == null) first = chunk;
-            JSONObject choice = chunk.getJSONArray("choices").getJSONObject(0), delta = choice.getJSONObject("delta");
-            text.append(delta.optString("content", ""));
-            reasoning.append(delta.optString("reasoning_content", ""));
-            JSONArray tc = delta.optJSONArray("tool_calls");
-            if (tc != null) for (int i = 0; i < tc.length(); i++) {
-                JSONObject part=tc.getJSONObject(i);Object rawIndex=part.opt("index");
-                if(!(rawIndex instanceof Number)||((Number)rawIndex).doubleValue()!=((Number)rawIndex).intValue())throw new IOException("Invalid tool delta index");
-                int index=((Number)rawIndex).intValue();Call call=assembled.get(index);if(call==null){call=new Call();assembled.put(index,call);}
-                String id=part.optString("id","");if(!id.isEmpty()){if(!call.id.isEmpty()&&!call.id.equals(id))throw new IOException("Aggregate tool id changed");call.id=id;}
-                JSONObject fn=part.optJSONObject("function");if(fn!=null){String name=fn.optString("name","");if(!name.isEmpty()){if(!call.name.isEmpty()&&!call.name.equals(name))throw new IOException("Aggregate tool name changed");call.name=name;}call.args.append(fn.optString("arguments",""));}
+        try {
+            while ((line = reader.readLine()) != null) {
+                total += line.getBytes(StandardCharsets.UTF_8).length + 1;
+                if (total > AGGREGATE_LIMIT) throw new IOException("Qoder aggregate too large");
+                if (!line.startsWith("data: ") || line.equals("data: [DONE]")) continue;
+                JSONObject chunk = object(line.substring(6));
+                if (first == null) first = chunk;
+                JSONObject choice = chunk.getJSONArray("choices").getJSONObject(0), delta = choice.getJSONObject("delta");
+                text.append(delta.optString("content", ""));
+                reasoning.append(delta.optString("reasoning_content", ""));
+                JSONArray tc = delta.optJSONArray("tool_calls");
+                if (tc != null) for (int i = 0; i < tc.length(); i++) {
+                    JSONObject part=tc.getJSONObject(i);Object rawIndex=part.opt("index");
+                    if(!(rawIndex instanceof Number)||((Number)rawIndex).doubleValue()!=((Number)rawIndex).intValue())throw new IOException("Invalid tool delta index");
+                    int index=((Number)rawIndex).intValue();Call call=assembled.get(index);if(call==null){call=new Call();assembled.put(index,call);}
+                    String id=part.optString("id","");if(!id.isEmpty()){if(!call.id.isEmpty()&&!call.id.equals(id))throw new IOException("Aggregate tool id changed");call.id=id;}
+                    JSONObject fn=part.optJSONObject("function");if(fn!=null){String name=fn.optString("name","");if(!name.isEmpty()){if(!call.name.isEmpty()&&!call.name.equals(name))throw new IOException("Aggregate tool name changed");call.name=name;}call.args.append(fn.optString("arguments",""));}
+                }
+                if (!choice.isNull("finish_reason")) finish = choice.getString("finish_reason");
             }
-            if (!choice.isNull("finish_reason")) finish = choice.getString("finish_reason");
+        } finally {
+            reader.releaseBudget();
         }
         if (first == null || finish == null) throw new IOException("Incomplete Qoder response");
         for(Call call:assembled.values()){

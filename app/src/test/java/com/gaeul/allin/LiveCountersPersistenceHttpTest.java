@@ -513,7 +513,129 @@ public final class LiveCountersPersistenceHttpTest {
                     "reopened server missed persisted active counters: masked=" + gReopened.totalMasked.get() + " dropped=" + gReopened.totalContextDropped.get());
             gReopened.stop();
 
-            System.out.println("LiveCountersPersistenceHttpTest PASS checks=" + checks);
+            // 10) Large ledger (>512 KiB & >4096 delivery patches) must hydrate asynchronously without blocking startup,
+            // match UsageLedger.allTimeTotals(), and never lose or double-count concurrent live post-start requests.
+            Path dLarge = Files.createTempDirectory("allin-large-ledger-");
+            Path usageDir = dLarge.resolve("usage");
+            Files.createDirectories(usageDir);
+            final int histRows = 4500;
+            final long baseTs = System.currentTimeMillis() - 600_000L;
+            try (BufferedWriter bw = Files.newBufferedWriter(usageDir.resolve("ledger-202612.jsonl"), StandardCharsets.UTF_8)) {
+                for (int i = 0; i < histRows; i++) {
+                    String reqId = "req-large-" + i;
+                    long ts = baseTs + i;
+                    bw.write("{\"t\":" + ts + ",\"prov\":\"deepseek\",\"model\":\"synthetic\",\"st\":200,\"in\":10,\"out\":5,"
+                            + "\"terminal\":true,\"usageSource\":\"known\",\"inputKnown\":true,\"outputKnown\":true,"
+                            + "\"requestId\":\"" + reqId + "\",\"attempt\":1}\n");
+                    bw.write("{\"_patch\":\"delivery\",\"requestId\":\"" + reqId + "\",\"attempt\":1,\"t\":" + ts
+                            + ",\"deliveryStatus\":\"delivered\"}\n");
+                }
+            }
+            UsageLedger.init(dLarge.toFile());
+            UsageLedger.LiveTotalsSnapshot largeSnap = UsageLedger.captureLiveTotalsSnapshot();
+            check(largeSnap.totalBytes > GatewayServer.SYNC_LEDGER_HYDRATE_MAX_BYTES,
+                    "expected large ledger > 512KiB, got " + largeSnap.totalBytes);
+            long tScan0 = System.nanoTime();
+            long[] fastTotals = UsageLedger.scanLiveTotals(largeSnap, () -> false);
+            long fastMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tScan0);
+            check(fastTotals != null && fastTotals[0] == histRows && fastTotals[1] == (long) histRows * 15L,
+                    "fast single-pass scan mismatch: " + java.util.Arrays.toString(fastTotals) + " fastMs=" + fastMs);
+            long[] slowTotals = UsageLedger.allTimeTotals();
+            check(slowTotals[0] == fastTotals[0] && slowTotals[1] == fastTotals[1],
+                    "scanLiveTotals diverged from allTimeTotals: fast=" + java.util.Arrays.toString(fastTotals)
+                            + " all=" + java.util.Arrays.toString(slowTotals));
+
+            long tInit0 = System.nanoTime();
+            GatewayServer gLarge = createServer(dLarge, openAiFactory, agWire);
+            long initMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tInit0);
+            try {
+                // Immediately record one post-start live row concurrently with background hydration
+                UsageLedger.Row liveRow = new UsageLedger.Row();
+                liveRow.t = System.currentTimeMillis();
+                liveRow.prov = "deepseek";
+                liveRow.model = "synthetic";
+                liveRow.status = 200;
+                liveRow.in = 40;
+                liveRow.out = 60;
+                liveRow.terminal = true;
+                liveRow.usageSource = "known";
+                liveRow.inputKnown = true;
+                liveRow.outputKnown = true;
+                liveRow.requestId = "req-live-concurrent";
+                liveRow.attempt = 1;
+                liveRow.liveServer = gLarge;
+                UsageLedger.record(liveRow);
+
+                java.lang.reflect.Field hydrateF = GatewayServer.class.getDeclaredField("ledgerHydrateThread");
+                hydrateF.setAccessible(true);
+                Thread hydrateT = (Thread) hydrateF.get(gLarge);
+                check(hydrateT != null, "expected async ledgerHydrateThread for large ledger");
+                hydrateT.join(5000L);
+                check(!hydrateT.isAlive(), "async ledger hydration did not finish within 5s");
+                check(initMs < 250L, "large ledger initPersistentLiveCounters blocked startup: initMs=" + initMs);
+                check(gLarge.totalRequests.get() == histRows + 1,
+                        "concurrent live + async hydrated requests mismatch: got=" + gLarge.totalRequests.get());
+                check(gLarge.totalTokens.get() == (long) histRows * 15L + 100L,
+                        "concurrent live + async hydrated tokens mismatch: got=" + gLarge.totalTokens.get());
+            } finally {
+                gLarge.stop();
+            }
+
+            // 11) Heavy user ledger benchmark (20,000 rows + 20,000 delivery patches across 20 days):
+            //     summary(7), heatmap(), and recentRequests(50) must stay fast (<2s) and exact with zero O(N^2) blowup.
+            Path dHeavy = Files.createTempDirectory("allin-heavy-ledger-");
+            Path heavyUsage = dHeavy.resolve("usage");
+            Files.createDirectories(heavyUsage);
+            final int heavyRows = 20000;
+            final long nowHeavy = System.currentTimeMillis();
+            final long dayMs = 86_400_000L;
+            int expected7d = 0;
+            java.util.Calendar cal7 = java.util.Calendar.getInstance(java.util.TimeZone.getDefault(), Locale.US);
+            cal7.setTimeInMillis(nowHeavy);
+            cal7.set(java.util.Calendar.HOUR_OF_DAY, 0); cal7.set(java.util.Calendar.MINUTE, 0);
+            cal7.set(java.util.Calendar.SECOND, 0); cal7.set(java.util.Calendar.MILLISECOND, 0);
+            cal7.add(java.util.Calendar.DAY_OF_MONTH, -6);
+            long from7d = cal7.getTimeInMillis();
+            try (BufferedWriter bw = Files.newBufferedWriter(heavyUsage.resolve("ledger-202612.jsonl"), StandardCharsets.UTF_8)) {
+                for (int i = 0; i < heavyRows; i++) {
+                    long ts = nowHeavy - (long) (heavyRows - 1 - i) * (20L * dayMs / heavyRows);
+                    if (ts >= from7d && ts <= nowHeavy) expected7d++;
+                    String reqId = "req-heavy-" + i;
+                    bw.write("{\"t\":" + ts + ",\"prov\":\"deepseek\",\"model\":\"synthetic\",\"st\":200,\"in\":10,\"out\":5,"
+                            + "\"terminal\":true,\"usageSource\":\"known\",\"inputKnown\":true,\"outputKnown\":true,"
+                            + "\"requestId\":\"" + reqId + "\",\"attempt\":1}\n");
+                    bw.write("{\"_patch\":\"delivery\",\"requestId\":\"" + reqId + "\",\"attempt\":1,\"t\":" + ts
+                            + ",\"deliveryStatus\":\"delivered\"}\n");
+                }
+            }
+            UsageLedger.init(dHeavy.toFile());
+            long tSum0 = System.nanoTime();
+            JSONObject sum7 = UsageLedger.summary(7, "model");
+            long sum7Ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tSum0);
+            long tSumCached0 = System.nanoTime();
+            JSONObject sum7Cached = UsageLedger.summary(7, "model");
+            long sum7CachedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tSumCached0);
+            long tHeat0 = System.nanoTime();
+            JSONObject heatHeavy = UsageLedger.heatmap();
+            long heatMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tHeat0);
+            long tSess0 = System.nanoTime();
+            JSONArray sess50 = UsageLedger.recentRequests(50);
+            long sessMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tSess0);
+            check(sum7.getJSONObject("totals").getLong("requests") == expected7d,
+                    "heavy 7d requests mismatch: got=" + sum7.getJSONObject("totals") + " expected=" + expected7d);
+            check(sum7Cached.getJSONObject("totals").getLong("requests") == expected7d, "cached summary mismatch");
+            check(heatHeavy.getJSONObject("totals").getLong("requests") == heavyRows
+                    && heatHeavy.getJSONObject("totals").getLong("tokens") == (long) heavyRows * 15L,
+                    "heavy heatmap mismatch: " + heatHeavy.getJSONObject("totals"));
+            check(sess50.length() == 50 && "req-heavy-19999".equals(sess50.getJSONObject(0).optString("requestId")),
+                    "heavy recentRequests(50) mismatch: len=" + sess50.length());
+            check(sum7Ms < 2000L && heatMs < 2500L && sessMs < 2500L,
+                    "heavy 40k-line ledger queries too slow: sum7Ms=" + sum7Ms + " heatMs=" + heatMs + " sessMs=" + sessMs);
+
+            System.out.println("LiveCountersPersistenceHttpTest PASS checks=" + checks
+                    + " largeInitMs=" + initMs + " fastScanMs=" + fastMs
+                    + " heavySum7Ms=" + sum7Ms + " cachedSum7Ms=" + sum7CachedMs
+                    + " heavyHeatMs=" + heatMs + " heavySessMs=" + sessMs);
         } finally {
             UsageLedger.setHooks(null);
         }

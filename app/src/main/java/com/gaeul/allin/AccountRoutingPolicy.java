@@ -110,7 +110,10 @@ final class AccountRoutingPolicy {
             // short one by its reset when the provider actually calls it a daily budget.
             String name=w.optString("name","").toLowerCase(Locale.ROOT);
             boolean throughput=name.contains("hour")||name.equals("interval")||name.equals("primary_window")||name.equals("five_hour");
-            if(reset>now&&!throughput&&!(expires==reset&&amount!=null))best=Math.max(best,pct/Math.max(1,(reset-now)/3600000d));
+            Double outlasts=nonnegative(w.opt("outlasts"));
+            double resetShare=outlasts!=null && total!=null && total>0 && left!=null && outlasts<=left
+                    ?Math.min(pct,100*(left-outlasts)/total):pct;
+            if(reset>now&&!throughput&&!(expires==reset&&amount!=null))best=Math.max(best,resetShare/Math.max(1,(reset-now)/3600000d));
         }
         return best;
     }

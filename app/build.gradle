@@ -15,8 +15,8 @@ android {
         applicationId 'com.gaeul.allin'
         minSdk 24
         targetSdk 34
-        versionCode 169
-        versionName '1.2.161-test'
+        versionCode 182
+        versionName '1.2.174-test'
         testInstrumentationRunner 'com.gaeul.allin.RepairInstrumentation'
     }
 
@@ -114,6 +114,7 @@ def offlineTestMains = [
         'com.gaeul.allin.AccountTransferGatewayOfflineTest',
         'com.gaeul.allin.ProviderStreamContractHttpTest',
         'com.gaeul.allin.CatPawIncrementalHttpTest',
+        'com.gaeul.allin.ProviderNovemberUpdatesHttpTest',
         'com.gaeul.allin.CatPawAccountStatusHttpTest',
         'com.gaeul.allin.ProviderUpstreamParityOfflineTest',
         'com.gaeul.allin.ProviderAlignmentRegressionTest',
@@ -184,6 +185,8 @@ def offlineTestMains = [
         'com.gaeul.allin.WorkBuddyCompatibilityGatewayHttpTest',
         'com.gaeul.allin.WorkBuddyHarnessSettingsOfflineTest',
         'com.gaeul.allin.UsageLedgerPartialPersistenceOfflineTest',
+        'com.gaeul.allin.UsageLedgerScalabilityOfflineTest',
+        'com.gaeul.allin.GatewayPortOfflineTest',
         'com.gaeul.allin.AnthropicBridgeRequestTest',
         'com.gaeul.allin.WorkBuddyRequestPolicyOfflineTest',
         'com.gaeul.allin.ProviderEndpointProbeHttpTest',
@@ -284,6 +287,8 @@ def offlineTestMains = [
 
         'com.gaeul.allin.TraeGatewayHttpTest',
         'com.gaeul.allin.TraeMaxUsageGatewayHttpTest',
+        'com.gaeul.allin.DoubaoWorkProtocolOfflineTest',
+        'com.gaeul.allin.DoubaoWorkGatewayHttpTest',
 
         'com.gaeul.allin.ProviderEnabledOfflineTest',
         'com.gaeul.allin.WorkBuddyHarnessPolicyOfflineTest',

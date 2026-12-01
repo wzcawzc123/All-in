@@ -169,12 +169,13 @@ final class GatewayAccessCatalog {
             }
             return false;
         }
-        if ("deepseek-web".equals(protocol) || "qoder".equals(protocol) || "catpaw".equals(protocol) || "antigravity".equals(protocol) || "copilot".equals(protocol) || "minimax".equals(protocol) || "cline".equals(protocol)) {
+        if ("deepseek-web".equals(protocol) || "qoder".equals(protocol) || "catpaw".equals(protocol) || "doubao-work".equals(protocol) || "antigravity".equals(protocol) || "copilot".equals(protocol) || "minimax".equals(protocol) || "cline".equals(protocol)) {
             for (int i=0; accounts!=null && i<accounts.length(); i++) {
                 JSONObject a=accounts.optJSONObject(i); if (!enabled(a) || !supportsAccountModel(a,model,p.optBoolean("accessAccountCatalogScoped", false) || hasAccountCatalog(accounts))) continue;
                 if ("deepseek-web".equals(protocol) && (present(a,"access") || present(a,"token"))) return true;
+                if ("doubao-work".equals(protocol) && (present(a,"cookie") || present(a,"token"))) return true;
                 if (("copilot".equals(protocol) || "minimax".equals(protocol)) && (present(a,"refresh") || present(a,"token"))) return true;
-                if (!"deepseek-web".equals(protocol) && !"copilot".equals(protocol) && !"minimax".equals(protocol) && present(a,"token")) return true;
+                if (!"deepseek-web".equals(protocol) && !"doubao-work".equals(protocol) && !"copilot".equals(protocol) && !"minimax".equals(protocol) && present(a,"token")) return true;
             }
             return "cline".equals(protocol) && usableKey(p,model);
         }

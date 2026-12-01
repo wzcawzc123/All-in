@@ -12,15 +12,18 @@ Object.defineProperty(navigator,'clipboard',{value:{writeText(){copies++;throw E
 window.AllInNative={openAccountTransfer(action,id){calls.push({action,id});return true}};
 ${code}
 (async()=>{
- for(const id of [...ACCOUNT_FILE_PROVIDERS].filter(id=>id!=='doubao'&&id!=='doubao-web')){
+ for(const id of ACCOUNT_FILE_PROVIDERS){
+  // doubao/doubao-web 卡片走专用导入按钮，ensureAccountFileButtons 会跳过它们，单独断言。
+  if (id === 'doubao' || id === 'doubao-web') continue;
   const card=document.createElement('div');document.querySelector('#cards').appendChild(card);
   ensureAccountFileButtons(card,id);ensureAccountFileButtons(card,id);
   const buttons=card.querySelectorAll('button');check(buttons.length===2,'exactly one pair for '+id);
   buttons[0].click();buttons[1].click();check(calls[calls.length-2].action==='import'&&calls[calls.length-1].action==='export','native actions '+id);
   check(calls[calls.length-1].id===id,'correct provider '+id);
  }
- check(calls.length===40,'twenty generic implemented suppliers have both actions');
- for(const id of ['doubao','doubao-web']){
+ check(calls.length===42,'twenty-one implemented suppliers have both actions');
+ check(calls.filter(call=>call.id==='doubao-work').length===2,'Doubao Work has both account file actions');
+ for(const id of ['doubao-web']){
   const card=document.createElement('div');card.innerHTML='<button data-account-file-action="import">导入账号</button><button data-account-file-action="export">导出账号</button>';
   ensureAccountFileButtons(card,id);
   const buttons=card.querySelectorAll('button');check(buttons.length===2,'dedicated exactly one pair for '+id);

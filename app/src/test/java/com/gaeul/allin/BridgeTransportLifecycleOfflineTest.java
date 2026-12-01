@@ -17,11 +17,13 @@ public final class BridgeTransportLifecycleOfflineTest {
     static final class Peer implements AutoCloseable {
         final ServerSocket listener=new ServerSocket();final AtomicInteger sends=new AtomicInteger();final AtomicReference<Throwable> failure=new AtomicReference<>();final Thread worker;volatile Socket accepted;
         Peer(Action action)throws Exception {
-            listener.setReuseAddress(true);listener.bind(new InetSocketAddress("127.0.0.1",3425));listener.setSoTimeout(7000);
-            worker=new Thread(()->{try(Socket s=listener.accept()){accepted=s;s.setSoTimeout(5000);readRequest(s.getInputStream());sends.incrementAndGet();action.run(s);}catch(SocketException closed){if(!listener.isClosed())failure.set(closed);}catch(Throwable e){failure.set(e);}},"bridge-fixture-peer");worker.start();
+            listener.bind(new InetSocketAddress("127.0.0.1",0));listener.setSoTimeout(7000);
+            BridgeSocketIdentity identity = new BridgeSocketIdentity();
+            LocalBridge.useEndpointForTests(new LocalBridge.Endpoint(listener.getLocalPort(), identity));
+            worker=new Thread(()->{try(Socket s=listener.accept()){accepted=s;identity.accepted(s);s.setSoTimeout(5000);readRequest(s.getInputStream());sends.incrementAndGet();action.run(s);}catch(SocketException closed){if(!listener.isClosed())failure.set(closed);}catch(Throwable e){failure.set(e);}},"bridge-fixture-peer");worker.start();
         }
         void complete()throws Exception{worker.join(7000);check(!worker.isAlive(),"peer exited");if(failure.get()!=null)throw new AssertionError("peer failed",failure.get());}
-        public void close()throws Exception{listener.close();if(accepted!=null)accepted.close();worker.join(7000);if(worker.isAlive())throw new AssertionError("fixture leaked a peer");}
+        public void close()throws Exception{LocalBridge.useEndpointForTests(null);listener.close();if(accepted!=null)accepted.close();worker.join(7000);if(worker.isAlive())throw new AssertionError("fixture leaked a peer");}
     }
     static void readRequest(InputStream in)throws IOException {
         ByteArrayOutputStream h=new ByteArrayOutputStream();int a=-1,b=-1,c=-1,x;while((x=in.read())!=-1){h.write(x);if(h.size()>32768)throw new IOException("fixture request too large");if(a==13&&b==10&&c==13&&x==10)break;a=b;b=c;c=x;}
@@ -67,6 +69,42 @@ public final class BridgeTransportLifecycleOfflineTest {
             check(error.get()!=null&&error.get().isEmpty(),"valid long stream finishes without error");check(received.get()>BoundedResponse.MAX_BYTES,"SSE total exceeds ordinary-response cap without being aggregated or rejected");check(lines.get()==frames+1,"every incremental line retained");p.complete();check(p.sends.get()==1,"long stream sent once");
         }
     }
+    static void unpairedConnection() throws Exception {
+        for (boolean stream : new boolean[]{false, true}) {
+            try (ServerSocket listener = new ServerSocket()) {
+                listener.bind(new InetSocketAddress(LocalBridge.HOST, 0));
+                listener.setSoTimeout(2000);
+                LocalBridge.useEndpointForTests(new LocalBridge.Endpoint(listener.getLocalPort(), new BridgeSocketIdentity()));
+                AtomicInteger firstByte = new AtomicInteger(-2);
+                AtomicReference<Throwable> error = new AtomicReference<>();
+                Thread receiver = new Thread(() -> {
+                    try (Socket socket = listener.accept()) {
+                        socket.setSoTimeout(3000);
+                        firstByte.set(socket.getInputStream().read());
+                    } catch (IOException failure) { error.set(failure); }
+                });
+                receiver.start();
+                try {
+                    if (stream) {
+                        AtomicInteger status = new AtomicInteger(-1);
+                        LocalBridge.stream("POST", "/v1/chat/completions", "{}", 750, new LocalBridge.StreamCallback() {
+                            public boolean onLine(String line) { throw new AssertionError("unpaired stream data"); }
+                            public void onDone(int code, String reason) { status.set(code); }
+                        });
+                        check(status.get() == 0, "unpaired stream rejected");
+                    } else {
+                        check(LocalBridge.requestResult("POST", "/api/privacy", "{}", 750).status == 0,
+                                "unpaired ordinary request rejected");
+                    }
+                    receiver.join(4000);
+                    check(!receiver.isAlive() && error.get() == null && firstByte.get() == -1,
+                            "unpaired receiver observed EOF with zero request bytes");
+                } finally {
+                    LocalBridge.useEndpointForTests(null);
+                }
+            }
+        }
+    }
     static void malformedChunks()throws Exception {
         for(String body:new String[]{"2\r\nx","2\r\n{}xx0\r\n\r\n","-1\r\n","aZ\r\n","0\r\nX: unfinished\r\n","0\n\n","2\r\n{}\r\n"}){
             boolean rejected=false;try(InputStream in=new LocalBridge.ChunkedIn(new ByteArrayInputStream(body.getBytes(StandardCharsets.US_ASCII)))){in.readAllBytes();}catch(IOException expected){rejected=true;}check(rejected,"malformed chunk is not successful EOF");
@@ -78,7 +116,7 @@ public final class BridgeTransportLifecycleOfflineTest {
         check(timed&&closed.get(),"ordinary control read has a total deadline and closes on failure");
     }
     public static void main(String[] args)throws Exception {
-        TestPrivacyScope.initialize();framedWithoutEof(false);framedWithoutEof(true);slowDeadline();cancelBeforeConnect();for(String mode:new String[]{"manual","page","destroy"})cancelOwnedStream(mode);longStream();malformedChunks();boundedSlowRead();
+        TestPrivacyScope.initialize();unpairedConnection();framedWithoutEof(false);framedWithoutEof(true);slowDeadline();cancelBeforeConnect();for(String mode:new String[]{"manual","page","destroy"})cancelOwnedStream(mode);longStream();malformedChunks();boundedSlowRead();
         System.out.println("BridgeTransportLifecycleOfflineTest PASS: "+checks+" checks; heapLimit="+Runtime.getRuntime().maxMemory()+"; sampledStreamPeak="+peakUsed.get());
     }
 }

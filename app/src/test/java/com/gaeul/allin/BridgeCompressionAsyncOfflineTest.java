@@ -58,12 +58,16 @@ public final class BridgeCompressionAsyncOfflineTest {
         Object bridge=AdvisoryBoundaryOfflineTest.nativeBridge(),owner=activity(bridge);Field generation=MainActivity.class.getDeclaredField("bridgePageGeneration");generation.setAccessible(true);Field destroyed=MainActivity.class.getDeclaredField("bridgeDestroyed");destroyed.setAccessible(true);Method cancel=MainActivity.class.getDeclaredMethod("cancelBridgeCalls");cancel.setAccessible(true);Method m=request(bridge);
         long captured=generation.getLong(owner);AtomicReference<Throwable> failure=new AtomicReference<>();AtomicReference<JSONObject> response=new AtomicReference<>();AtomicInteger sends=new AtomicInteger();CountDownLatch ready=new CountDownLatch(1),go=new CountDownLatch(1);
         try(ServerSocket listener=new ServerSocket()) {
-            listener.setReuseAddress(true);listener.bind(new InetSocketAddress("127.0.0.1",3425));listener.setSoTimeout(800);
-            Thread peer=new Thread(()->{try(Socket s=listener.accept()){s.setSoTimeout(3000);BridgeTransportLifecycleOfflineTest.readRequest(s.getInputStream());sends.incrementAndGet();BridgeTransportLifecycleOfflineTest.write(s.getOutputStream(),"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");}catch(SocketTimeoutException noConnection){}catch(Throwable t){failure.set(t);}},"async-count-peer");peer.start();
+            listener.bind(new InetSocketAddress("127.0.0.1",0));listener.setSoTimeout(800);
+            BridgeSocketIdentity identity = new BridgeSocketIdentity();
+            LocalBridge.useEndpointForTests(new LocalBridge.Endpoint(listener.getLocalPort(), identity));
+            Thread peer=new Thread(()->{try(Socket s=listener.accept()){identity.accepted(s);s.setSoTimeout(3000);BridgeTransportLifecycleOfflineTest.readRequest(s.getInputStream());sends.incrementAndGet();BridgeTransportLifecycleOfflineTest.write(s.getOutputStream(),"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");}catch(SocketTimeoutException noConnection){}catch(Throwable t){failure.set(t);}},"async-count-peer");peer.start();
             Thread worker=new Thread(()->{try{ready.countDown();await(go);Object value=m.getParameterCount()==4?ConfigConsistencyOfflineTest.invoke(m,bridge,"POST","/api/privacy","{}",captured):ConfigConsistencyOfflineTest.invoke(m,bridge,"POST","/api/privacy","{}");response.set(new JSONObject((String)value));}catch(Throwable t){failure.set(t);}},"delayed-bridge-request");worker.start();await(ready);
             if(!mode.equals("fresh")){synchronized(owner){generation.setLong(owner,captured+1);ConfigConsistencyOfflineTest.invoke(cancel,owner);if(mode.equals("destroy"))destroyed.setBoolean(owner,true);}}
             go.countDown();ConfigConsistencyOfflineTest.join(worker);ConfigConsistencyOfflineTest.join(peer);if(failure.get()!=null)throw new AssertionError(failure.get());
             check(sends.get()==(mode.equals("fresh")?1:0),mode+" async start actual requests="+sends.get());check(response.get()!=null&&response.get().getInt("status")== (mode.equals("fresh")?200:0),"old page cannot send a late ordinary request; fresh page remains usable");
+        } finally {
+            LocalBridge.useEndpointForTests(null);
         }
     }
     public static void main(String[] args)throws Exception {
