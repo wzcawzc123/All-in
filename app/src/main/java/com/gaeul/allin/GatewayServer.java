@@ -17318,9 +17318,10 @@ public class GatewayServer extends NanoHTTPD {
             preReadError = null;
             }
             out.status = statusCode;
-            // 401/402/429 都是账号级信号（认证失败、欠费、额度用尽/限流）：上游响应体常被脱敏，
-            // 不能依赖可解析的 error 结构才换号，否则客户端会直接看到 401/429。
-            if (statusCode == 401 || statusCode == 402 || statusCode == 429) out.stopFallback = false;
+            // 401 语义即认证失败：无条件换号（body 是否可解析都不影响）。
+            // 402/429 必须由结构化拒绝证据驱动（error.complete + PatiencePolicy），
+            // 模糊 429 不重放是上游的既定策略（防未知执行状态重复扣费）。
+            if (statusCode == 401) out.stopFallback = false;
             if (isWorkBuddy && statusCode == 400) out.stopFallback = true;
 
             if ("loomy".equals(target.providerId)) {
@@ -22967,6 +22968,10 @@ public class GatewayServer extends NanoHTTPD {
         String raw, safe;
         boolean complete;
     }
+    private static String firstNonEmptyStr(Object... values) {
+        for(Object v:values) if(v instanceof String && !((String)v).trim().isEmpty()) return ((String)v).trim();
+        return "";
+    }
     private WorkBuddyError readWorkBuddyError(HttpURLConnection conn, RouteTarget target, Attempt out) {
         WorkBuddyError result = new WorkBuddyError();
         result.safe = "{\"error\":{\"message\":\"Upstream error unavailable or truncated [REDACTED]\"}}";
@@ -23007,6 +23012,20 @@ public class GatewayServer extends NanoHTTPD {
             if(!(message instanceof String))message=json.opt("msg");
             if(!(message instanceof String))message=json.opt("message");
             if(!(message instanceof String)&&json.opt("error") instanceof String)message=json.opt("error");
+            // workbuddy 的额度拒绝形如 {"error":{"data":{"code":14018,"msg":"额度已用尽"}}}，
+            // code/msg 藏在 data 里；提升到 error 顶层，下游 PatiencePolicy/confirmedAccountRefusal
+            // 才能把结构化 429 与「模糊 429」区分开（后者按上游策略不换号）。
+            if(errorDetail!=null && errorDetail.opt("data") instanceof JSONObject) {
+                JSONObject data=errorDetail.optJSONObject("data");
+                if(errorDetail.optString("code","").isEmpty()) {
+                    String nested=firstNonEmptyStr(data.opt("code"),data.opt("errorCode"));
+                    if(!nested.isEmpty()) errorDetail.put("code",nested);
+                }
+                if(!(message instanceof String)) {
+                    String nestedMsg=firstNonEmptyStr(data.opt("msg"),data.opt("message"));
+                    if(!nestedMsg.isEmpty()) { message=nestedMsg; errorDetail.put("message",nestedMsg); }
+                }
+            }
             result.raw=message instanceof String?(String)message:"";
             result.safe = safeUpstreamErrorJson(body, target); result.complete = true;
         } catch (Exception ignored) { }
