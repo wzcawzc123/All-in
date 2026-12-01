@@ -17166,8 +17166,9 @@ public class GatewayServer extends NanoHTTPD {
             preReadError = null;
             }
             out.status = statusCode;
-            // 401 是账号级认证失败：坏账号（被吊销/挤下线）应换下一个，而不是把 401 直接抛给客户端。
-            if (statusCode == 401) out.stopFallback = false;
+            // 401/402/429 都是账号级信号（认证失败、欠费、额度用尽/限流）：上游响应体常被脱敏，
+            // 不能依赖可解析的 error 结构才换号，否则客户端会直接看到 401/429。
+            if (statusCode == 401 || statusCode == 402 || statusCode == 429) out.stopFallback = false;
             if (isWorkBuddy && statusCode == 400) out.stopFallback = true;
 
             if ("loomy".equals(target.providerId)) {
