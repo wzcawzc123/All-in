@@ -13549,7 +13549,7 @@ public class GatewayServer extends NanoHTTPD {
         return Math.max(0,wait);
     }
     private void rememberAccountRefusal(RouteTarget target,Attempt attempt) {
-        if(target.account==null || (attempt.status!=429 && attempt.status!=402) || !accountSwitchAllowed(attempt))return;
+        if(target.account==null || (attempt.status!=429 && attempt.status!=402 && attempt.status!=401) || !accountSwitchAllowed(attempt))return;
         // These adapters own their typed cooldown and no-replay policies; do not duplicate them.
         if(java.util.Arrays.asList("trae-cn","qoder_cn","raccoon","loomy","cline","catpaw","github-copilot","minimax-code").contains(target.providerId))return;
         long now=System.currentTimeMillis();String hint=attempt.retryAfter;
@@ -13611,10 +13611,11 @@ public class GatewayServer extends NanoHTTPD {
     }
     private static boolean confirmedAccountRefusal(int status,String body) {
         if(status!=401 && status!=402 && status!=429)return false;
+        // 401 语义上就是认证失败：网关层常回 HTML 或脱敏 body，不能因为解析不了就当成非账号级。
+        if(status==401)return true;
         try {
             JSONObject root=new JSONObject(body),error=root.optJSONObject("error");
             if(error==null || body.contains("unavailable or truncated"))return false;
-            if(status==401)return true;
             String code=error.optString("code",root.optString("code","")),type=error.optString("type","");
             return java.util.Arrays.asList("rate_limit_error","rate_limit","rate_limit_exceeded","quota_exceeded","insufficient_quota","credits_exhausted","14018").contains(code)
                     || java.util.Arrays.asList("rate_limit_error","rate_limit","rate_limit_exceeded","quota_exceeded","insufficient_quota","credits_exhausted").contains(type);
@@ -16992,6 +16993,8 @@ public class GatewayServer extends NanoHTTPD {
             preReadError = null;
             }
             out.status = statusCode;
+            // 401 是账号级认证失败：坏账号（被吊销/挤下线）应换下一个，而不是把 401 直接抛给客户端。
+            if (statusCode == 401) out.stopFallback = false;
             if (isWorkBuddy && statusCode == 400) out.stopFallback = true;
 
             if ("loomy".equals(target.providerId)) {
