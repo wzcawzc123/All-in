@@ -317,7 +317,16 @@ public final class LiveCountersPersistenceHttpTest {
                 httpCall(port2, "POST", "/v1/chat/completions", new JSONObject().put("model", "deepseek/synthetic").put("stream", false)
                         .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "transition"))).toString());
                 Thread.sleep(550L);
+                // 后台合并写注入了 300ms 延迟，CI 上可能仍有上一轮的写在进行；
+                // 先等计数器静默（有界）再取基线，否则尾巴会被计入"零命中新增写盘"。
                 int writesBeforePlain = diskWrites.get();
+                long quiesceDeadline = System.currentTimeMillis() + 3000L;
+                while (System.currentTimeMillis() < quiesceDeadline) {
+                    Thread.sleep(200L);
+                    int settled = diskWrites.get();
+                    if (settled == writesBeforePlain) break;
+                    writesBeforePlain = settled;
+                }
                 for (int i = 0; i < 5; i++) {
                     httpCall(port2, "POST", "/v1/chat/completions", new JSONObject().put("model", "deepseek/synthetic").put("stream", false)
                             .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "plain text " + i))).toString());
