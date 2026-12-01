@@ -3315,6 +3315,11 @@ public class GatewayServer extends NanoHTTPD {
     }
     private static double traeUsageRound(double value) { return Math.round(value*100.0)/100.0; }
 
+    private HttpURLConnection openBillingConnection(String url) throws IOException {
+        if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
+        return openVendorConnection(url);
+    }
+
     private JSONObject fetchBillingAllowance(String provider, JSONObject account) throws Exception {
         ProviderBillingTransport fixture = billingTransport;
         if (fixture != null) return fixture.allowance(provider, account);
@@ -3385,12 +3390,13 @@ public class GatewayServer extends NanoHTTPD {
             if(!WorkBuddyAllowance.eligible(account)) throw new WorkBuddyAllowance.Failure("key_not_supported",false);
             JSONObject fresh=ensureStoredToken(provider,account,null), result;
             billingAdoptWorkBuddyRefresh(account,fresh);
-            try { result=WorkBuddyAllowance.fetch(provider,fresh,this::openVendorConnection,"pace".equals(AccountRoutingPolicy.mode(getProviderById(provider)))); }
+            try { result=WorkBuddyAllowance.fetch(provider,fresh,this::openBillingConnection,"pace".equals(AccountRoutingPolicy.mode(getProviderById(provider)))); }
             catch(WorkBuddyAllowance.Failure refused) {
                 if(!refused.invalidToken || !"oauth".equals(fresh.optString("type")) || fresh.optString("refresh","").isEmpty())throw refused;
+                if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
                 fresh=ensureStoredToken(provider,fresh,storedAccess(fresh));
                 billingAdoptWorkBuddyRefresh(account,fresh);
-                result=WorkBuddyAllowance.fetch(provider,fresh,this::openVendorConnection,"pace".equals(AccountRoutingPolicy.mode(getProviderById(provider))));
+                result=WorkBuddyAllowance.fetch(provider,fresh,this::openBillingConnection,"pace".equals(AccountRoutingPolicy.mode(getProviderById(provider))));
             }
             synchronized(this) {
                 JSONObject current=storedTokenAccount(configJson,provider,storedTokenIdentity(account));
@@ -3606,7 +3612,77 @@ public class GatewayServer extends NanoHTTPD {
         if (!Double.isFinite(value)) return null;
         return ZCodeAuth.giftNumber(value);
     }
-    private JSONObject billingSnapshot(String id, JSONObject provider, Map<String, Long> snapshotEpochs) throws Exception {
+    private static final int BILLING_ACCOUNT_CONCURRENCY = 6;
+    private static final long BILLING_BASE_TIMEOUT_MS = 20_000L;
+    private static final long BILLING_MAX_TIMEOUT_MS = 45_000L;
+    // A cancelled HTTP read can outlive its refresh. Keep its slot until the worker exits.
+    private Map<String, java.util.concurrent.Semaphore> billingAccountSlots;
+    private synchronized java.util.concurrent.Semaphore billingAccountSlots(String provider) {
+        if (billingAccountSlots == null) billingAccountSlots = new HashMap<>();
+        return billingAccountSlots.computeIfAbsent(provider,
+                key -> new java.util.concurrent.Semaphore(BILLING_ACCOUNT_CONCURRENCY));
+    }
+    private volatile long billingTimeoutOverrideMs;
+    void setBillingTimeoutForTest(long timeoutMs) { billingTimeoutOverrideMs = timeoutMs; }
+
+    private long billingTimeoutMillis(int enabledAccounts) {
+        long override = billingTimeoutOverrideMs;
+        if (override > 0L) return override;
+        if (enabledAccounts <= BILLING_ACCOUNT_CONCURRENCY) return BILLING_BASE_TIMEOUT_MS;
+        long extraBatches = (enabledAccounts - 1L) / BILLING_ACCOUNT_CONCURRENCY;
+        return Math.min(BILLING_MAX_TIMEOUT_MS, BILLING_BASE_TIMEOUT_MS + extraBatches * 5_000L);
+    }
+
+    private JSONObject billingAccountItem(String id, JSONArray ids, boolean supported, JSONObject a, Map<String, Long> snapshotEpochs) throws Exception {
+        if(Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
+        JSONObject item=new JSONObject().put("accountId",a.optString("id", "")).put("name",a.optString("name", ""));
+        if("zcode".equals(id) && !a.optString("jwt","").isEmpty()) {
+            try {
+                JSONObject gift=currentGift(a.optString("jwt",""),a.optString("device","")); JSONArray windows=new JSONArray();
+                if(gift!=null && gift.optBoolean("ok",false)) for(int j=0;ids!=null && j<ids.length();j++) {
+                    String model=ids.optString(j,"");
+                    // 0.4 个单位也是「还能花」：按 long 截成 0 会把这张卡写成「已用完」。
+                    // 读不出来（null）时整个窗口不写，未知不补 0。
+                    Object rem=giftUnits(ZCodeGift.remainingUnitsFor(gift,model));
+                    if(rem!=null) windows.put(new JSONObject().put("name",model).put("scope","model").put("unit","gift_units").put("remaining",rem));
+                }
+                if(windows.length()>0) item.put("allowance",new JSONObject().put("kind","allowance").put("scope","account").put("unit","gift_units").put("windows",windows).put("observedAt",System.currentTimeMillis()));
+                else item.put("errorKind","unknown");
+            } catch(Exception e) { item.put("errorKind","unavailable"); }
+        } else if(!supported && billingTransport==null) item.put("errorKind",java.util.Arrays.asList("qoder_cn","workbuddy","workbuddy-ai","raccoon","trae-cn","trae-international","loomy","antigravity").contains(id)?"not_provided":"unsupported");
+        else try { JSONObject allowance=safeAllowance(id,fetchBillingAllowance(id,a)); if(allowance==null) item.put("errorKind","unknown"); else item.put("allowance",allowance); }
+        catch(CatPawAuth.AccountFailure e) { item.put("errorKind",e.expired()?"sign_in_required":"unavailable"); }
+        catch(WorkBuddyAllowance.Failure e) { item.put("errorKind",e.kind); }
+        catch(Exception e) { item.put("errorKind","unavailable"); }
+        if(Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
+        if(billingTransport==null) {
+            String accId = a.optString("id", "").trim();
+            Long epObj = snapshotEpochs == null ? null : snapshotEpochs.get(id + "|" + accId);
+            long accEpoch = epObj == null ? 0L : epObj.longValue();
+            String dn=resolveBillingDisplayName(id,a,item.has("allowance"),accEpoch);
+            if(!dn.isEmpty()) item.put("displayName",dn);
+        }
+        return billingAccountCurrent(id,a) ? item : null;
+    }
+
+    private String cachedBillingDisplayNameOnly(String id, JSONObject a, Map<String, Long> snapshotEpochs) {
+        if (billingTransport != null || a == null) return "";
+        String accId = a.optString("id", "").trim();
+        if (accId.isEmpty()) return "";
+        String cacheKey = id + "|" + accId;
+        Long epObj = snapshotEpochs == null ? null : snapshotEpochs.get(cacheKey);
+        long expectedEpoch = epObj == null ? 0L : epObj.longValue();
+        if (currentDisplayNameEpoch(cacheKey) != expectedEpoch) return "";
+        String nick = a.optString("nickname", "").trim();
+        if (!nick.isEmpty()) return nick;
+        DisplayNameEntry cached = displayNameCache().get(cacheKey);
+        if (cached != null && cached.epoch == expectedEpoch && billingDisplayNameFingerprint(id, a).equals(cached.fingerprint)) {
+            return cached.displayName == null ? "" : cached.displayName;
+        }
+        return "";
+    }
+
+    private JSONObject billingSnapshot(String id, JSONObject provider, Map<String, Long> snapshotEpochs, long softDeadlineNs) throws Exception {
         JSONObject models=new JSONObject();
         JSONArray ids=provider.optJSONArray("models"); JSONObject meta=provider.optJSONObject("modelMeta");
         for(int i=0;ids!=null && i<ids.length();i++) {
@@ -3639,37 +3715,121 @@ public class GatewayServer extends NanoHTTPD {
         }
         JSONArray results=new JSONArray(), accounts=provider.optJSONArray("accounts");
         boolean supported=java.util.Arrays.asList("codex","qoder_cn","cline","github-copilot","catpaw","raccoon","trae-cn","minimax-code","loomy","workbuddy","workbuddy-ai","doubao","doubao-web","croli").contains(id);
+        List<JSONObject> enabledAccounts = new ArrayList<>();
+        List<Integer> accountIndices = new ArrayList<>();
         for(int i=0;accounts!=null && i<accounts.length();i++) {
-            if(Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
-            JSONObject a=accounts.optJSONObject(i); if(!qoderEnabled(a)) continue;
-            JSONObject item=new JSONObject().put("accountId",a.optString("id", "")).put("name",a.optString("name", ""));
-            if("zcode".equals(id) && !a.optString("jwt","").isEmpty()) {
-                try {
-                    JSONObject gift=currentGift(a.optString("jwt",""),a.optString("device","")); JSONArray windows=new JSONArray();
-                    if(gift!=null && gift.optBoolean("ok",false)) for(int j=0;ids!=null && j<ids.length();j++) {
-                        String model=ids.optString(j,"");
-                        // 0.4 个单位也是「还能花」：按 long 截成 0 会把这张卡写成「已用完」。
-                        // 读不出来（null）时整个窗口不写，未知不补 0。
-                        Object rem=giftUnits(ZCodeGift.remainingUnitsFor(gift,model));
-                        if(rem!=null) windows.put(new JSONObject().put("name",model).put("scope","model").put("unit","gift_units").put("remaining",rem));
-                    }
-                    if(windows.length()>0) item.put("allowance",new JSONObject().put("kind","allowance").put("scope","account").put("unit","gift_units").put("windows",windows).put("observedAt",System.currentTimeMillis()));
-                    else item.put("errorKind","unknown");
-                } catch(Exception e) { item.put("errorKind","unavailable"); }
-            } else if(!supported && billingTransport==null) item.put("errorKind",java.util.Arrays.asList("qoder_cn","workbuddy","workbuddy-ai","raccoon","trae-cn","trae-international","loomy","antigravity").contains(id)?"not_provided":"unsupported");
-            else try { JSONObject allowance=safeAllowance(id,fetchBillingAllowance(id,a)); if(allowance==null) item.put("errorKind","unknown"); else item.put("allowance",allowance); }
-            catch(CatPawAuth.AccountFailure e) { item.put("errorKind",e.expired()?"sign_in_required":"unavailable"); }
-            catch(WorkBuddyAllowance.Failure e) { item.put("errorKind",e.kind); }
-            catch(Exception e) { item.put("errorKind","unavailable"); }
-            if(Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
-            if(billingTransport==null) {
-                String accId = a.optString("id", "").trim();
-                Long epObj = snapshotEpochs == null ? null : snapshotEpochs.get(id + "|" + accId);
-                long accEpoch = epObj == null ? 0L : epObj.longValue();
-                String dn=resolveBillingDisplayName(id,a,item.has("allowance"),accEpoch);
-                if(!dn.isEmpty()) item.put("displayName",dn);
+            JSONObject a=accounts.optJSONObject(i);
+            if (qoderEnabled(a)) {
+                enabledAccounts.add(a);
+                accountIndices.add(i);
             }
-            if(billingAccountCurrent(id,a)) results.put(item);
+        }
+        if (enabledAccounts.size() <= 1) {
+            for (JSONObject a : enabledAccounts) {
+                JSONObject item = billingAccountItem(id, ids, supported, a, snapshotEpochs);
+                if (item != null) results.put(item);
+            }
+            return new JSONObject().put("ok",true).put("provider",id).put("accounts",results).put("models",models);
+        }
+        java.util.concurrent.Semaphore slots = billingAccountSlots(id);
+        int poolSize = Math.min(enabledAccounts.size(), BILLING_ACCOUNT_CONCURRENCY);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(poolSize, work -> {
+            Thread worker = new Thread(work, "provider-billing-account");
+            worker.setDaemon(true);
+            return worker;
+        });
+        List<java.util.concurrent.FutureTask<JSONObject>> futures = new ArrayList<>(enabledAccounts.size());
+        List<JSONObject> workerAccounts = new ArrayList<>(enabledAccounts.size());
+        try {
+            for (JSONObject original : enabledAccounts) {
+                // Token adoption mutates this copy. A timed-out worker must never mutate
+                // the request snapshot while it is being filtered or reported.
+                JSONObject account = new JSONObject(original.toString());
+                workerAccounts.add(account);
+                java.util.concurrent.FutureTask<JSONObject> future = new java.util.concurrent.FutureTask<>(() -> {
+                    slots.acquire();
+                    try { return billingAccountItem(id, ids, supported, account, snapshotEpochs); }
+                    finally { slots.release(); }
+                });
+                futures.add(future);
+                pool.execute(scopedTask(future));
+            }
+            boolean[] completed = new boolean[enabledAccounts.size()];
+            JSONObject[] ordered = new JSONObject[enabledAccounts.size()];
+            int completedCount = 0;
+            boolean timedOutAny = false;
+            for (int i = 0; i < futures.size(); i++) {
+                if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
+                java.util.concurrent.FutureTask<JSONObject> f = futures.get(i);
+                long remainNs = softDeadlineNs - System.nanoTime();
+                try {
+                    if (f.isDone()) {
+                        ordered[i] = f.get();
+                        completed[i] = true;
+                        completedCount++;
+                    } else if (remainNs > 0L) {
+                        ordered[i] = f.get(remainNs, java.util.concurrent.TimeUnit.NANOSECONDS);
+                        completed[i] = true;
+                        completedCount++;
+                    } else {
+                        timedOutAny = true;
+                    }
+                } catch (java.util.concurrent.TimeoutException te) {
+                    timedOutAny = true;
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new java.io.InterruptedIOException("interrupted");
+                } catch (java.util.concurrent.ExecutionException ee) {
+                    if (ee.getCause() instanceof java.io.InterruptedIOException) {
+                        throw (java.io.InterruptedIOException) ee.getCause();
+                    }
+                    JSONObject a = enabledAccounts.get(i);
+                    if (billingAccountCurrent(id, a)) {
+                        workerAccounts.set(i, a);
+                        ordered[i] = new JSONObject().put("accountId", a.optString("id", ""))
+                                .put("name", a.optString("name", "")).put("errorKind", "unavailable");
+                    }
+                    completed[i] = true;
+                    completedCount++;
+                }
+            }
+            if (timedOutAny) {
+                for (int i = 0; i < futures.size(); i++) {
+                    if (!completed[i] && futures.get(i).isDone()) {
+                        try {
+                            ordered[i] = futures.get(i).get();
+                            completed[i] = true;
+                            completedCount++;
+                        } catch (Exception ignored) { }
+                    }
+                }
+                if (completedCount == 0) {
+                    throw new java.util.concurrent.TimeoutException("Billing timed out");
+                }
+                for (int i = 0; i < futures.size(); i++) {
+                    if (!completed[i]) {
+                        futures.get(i).cancel(true);
+                        JSONObject a = enabledAccounts.get(i);
+                        if (billingAccountCurrent(id, a)) {
+                            JSONObject fallback = new JSONObject().put("accountId", a.optString("id", ""))
+                                    .put("name", a.optString("name", "")).put("errorKind", "unavailable");
+                            String cachedDn = cachedBillingDisplayNameOnly(id, a, snapshotEpochs);
+                            if (!cachedDn.isEmpty()) fallback.put("displayName", cachedDn);
+                            ordered[i] = fallback;
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < ordered.length; i++) {
+                JSONObject item = ordered[i];
+                if (item != null) {
+                    if (completed[i]) accounts.put(accountIndices.get(i), workerAccounts.get(i));
+                    results.put(item);
+                }
+            }
+        } finally {
+            for (java.util.concurrent.FutureTask<JSONObject> f : futures) f.cancel(true);
+            pool.shutdownNow();
         }
         return new JSONObject().put("ok",true).put("provider",id).put("accounts",results).put("models",models);
     }
@@ -3848,8 +4008,8 @@ public class GatewayServer extends NanoHTTPD {
             }
             if (cached != null && !cached.displayName.isEmpty()) return cached.displayName;
             if (hasAllowance) {
-                nick = WorkBuddyAllowance.fetchNickname(provider, account, this::openVendorConnection);
-                if (!nick.isEmpty()) {
+                nick = WorkBuddyAllowance.fetchNickname(provider, account, this::openBillingConnection);
+                if (!nick.isEmpty() && !Thread.currentThread().isInterrupted()) {
                     return putBillingDisplayNameIfCurrent(provider, account, nick, expectedEpoch) ? nick : "";
                 }
             }
@@ -3916,13 +4076,21 @@ public class GatewayServer extends NanoHTTPD {
             snapshot=new JSONObject(provider.toString());
             snapshotEpochs = new HashMap<>(displayNameEpochs());
         }
+        JSONArray snapshotAccounts = snapshot.optJSONArray("accounts");
+        int enabledCount = 0;
+        for (int i = 0; snapshotAccounts != null && i < snapshotAccounts.length(); i++) {
+            if (qoderEnabled(snapshotAccounts.optJSONObject(i))) enabledCount++;
+        }
+        long totalTimeoutMs = billingTimeoutMillis(enabledCount);
+        long softMarginMs = Math.min(1500L, Math.max(100L, totalTimeoutMs / 5L));
+        long softDeadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(50L, totalTimeoutMs - softMarginMs));
         final Object billingOperation=new Object();
         if(billingBusyMap().putIfAbsent(id,billingOperation)!=null) return errorResponse(409,"Provider busy");
-        java.util.concurrent.FutureTask<JSONObject> task=new java.util.concurrent.FutureTask<>(() -> billingSnapshot(id,snapshot,snapshotEpochs));
+        java.util.concurrent.FutureTask<JSONObject> task=new java.util.concurrent.FutureTask<>(() -> billingSnapshot(id,snapshot,snapshotEpochs,softDeadlineNs));
         try { dispatchBilling(id, billingOperation, task); }
         catch(Throwable failure) { billingBusyMap().remove(id,billingOperation); return errorResponse(503,"Billing unavailable"); }
         try {
-            JSONObject result=task.get(20,java.util.concurrent.TimeUnit.SECONDS);
+            JSONObject result=task.get(totalTimeoutMs,java.util.concurrent.TimeUnit.MILLISECONDS);
             // Future completion precedes the worker thread's outer finally. Release
             // only this operation now; its late cleanup cannot clear a newer operation.
             billingBusyMap().remove(id,billingOperation);
@@ -3953,6 +4121,11 @@ public class GatewayServer extends NanoHTTPD {
             }
         }
         catch(java.util.concurrent.TimeoutException timeout) { task.cancel(true); return errorResponse(504,"Billing timed out"); }
+        catch(java.util.concurrent.ExecutionException ee) {
+            billingBusyMap().remove(id,billingOperation);
+            if(ee.getCause() instanceof java.util.concurrent.TimeoutException) return errorResponse(504,"Billing timed out");
+            return errorResponse(503,"Billing unavailable");
+        }
         catch(Exception e) { return errorResponse(503,"Billing unavailable"); }
     }
 

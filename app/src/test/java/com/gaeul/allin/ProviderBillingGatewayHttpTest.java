@@ -70,6 +70,160 @@ public final class ProviderBillingGatewayHttpTest {
         } finally { gateway.stop(); }
     }
 
+    static void manyAccountsBoundedConcurrencyAndPartialTimeout() throws Exception {
+        // 1) Drive the WorkBuddy meter, paid/free package and first nickname paths for all 36 accounts.
+        JSONArray many = new JSONArray();
+        for (int i = 0; i < 36; i++) {
+            many.put(WorkBuddyAllowanceRegressionTest.account("wb-" + i).put("nickname", ""));
+        }
+        JSONObject wbProvider = new JSONObject().put("id", "workbuddy").put("enabled", true)
+                .put("accountRouting", "pace").put("accounts", many);
+        JSONObject cfg = new JSONObject().put("setup", new JSONObject().put("done", true))
+                .put("server", new JSONObject().put("authKey", "fixture-auth"))
+                .put("providers", new JSONArray().put(wbProvider));
+        GatewayServer gateway = RoutingSetupOfflineTest.server(cfg);
+        try {
+            java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger peak = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger summaries = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger paid = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger free = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger nicknames = new java.util.concurrent.atomic.AtomicInteger();
+            gateway.setVendorConnectionsForTests(url -> {
+                try {
+                    return new WorkBuddyAllowanceRegressionTest.Conn(url, null) {
+                        @Override public int getResponseCode() {
+                            String uid = getRequestProperty("X-User-Id");
+                            int index = Integer.parseInt(uid.substring("uid-wb-".length()));
+                            String path = getURL().getPath();
+                            if (WorkBuddyAllowance.SUMMARY.equals(path)) {
+                                summaries.incrementAndGet();
+                                peak.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
+                                try { Thread.sleep(80L); }
+                                catch (InterruptedException e) { Thread.currentThread().interrupt(); return 503; }
+                                finally { inFlight.decrementAndGet(); }
+                                data = WorkBuddyAllowanceRegressionTest.sum(WorkBuddyAllowanceRegressionTest.pkg(200, 100 - index, 100 + index));
+                            } else if (WorkBuddyAllowance.ACCOUNTS.equals(path)) {
+                                nicknames.incrementAndGet();
+                                data = new JSONObject().put("accounts", new JSONArray().put(new JSONObject()
+                                        .put("uid", uid).put("nickname", "Synthetic " + index)));
+                            } else if (path.endsWith("-paid-packages") || path.endsWith("-free-packages")) {
+                                (path.endsWith("-paid-packages") ? paid : free).incrementAndGet();
+                                data = new JSONObject().put("Accounts", new JSONArray());
+                            } else {
+                                throw new AssertionError("unexpected WorkBuddy path " + path);
+                            }
+                            return 200;
+                        }
+                    };
+                } catch (Exception e) { throw new IOException(e); }
+            });
+            long t0 = System.nanoTime();
+            NanoHTTPD.Response resp = gateway.serve(request("127.0.0.1", "GET", "fixture-auth", "workbuddy"));
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            check(resp.getStatus().getRequestStatus() == 200, "36 accounts status 200");
+            JSONObject body = new JSONObject(ResponsesGatewayOfflineTest.read(resp.getData()));
+            JSONArray out = body.getJSONArray("accounts");
+            check(out.length() == 36, "all 36 accounts returned: " + out.length());
+            for (int i = 0; i < 36; i++) {
+                JSONObject row = out.getJSONObject(i);
+                check(("wb-" + i).equals(row.getString("accountId")), "order preserved at " + i);
+                check(row.getJSONObject("allowance").getInt("remaining") == 100 + i, "credits matched at " + i);
+                check(("Synthetic " + i).equals(row.getString("displayName")), "nickname matched at " + i);
+            }
+            check(summaries.get() == 36 && paid.get() == 36 && free.get() == 36 && nicknames.get() == 36,
+                    "one summary, paid/free package lookup and nickname per account");
+            check(peak.get() >= 2 && peak.get() <= 6, "bounded concurrency 2..6, got " + peak.get());
+            check(elapsedMs < 2000L, "36 accounts should finish concurrently (<2000ms), got " + elapsedMs + "ms");
+            System.out.println("36 synthetic billing accounts, peak=" + peak.get() + ", elapsedMs=" + elapsedMs
+                    + ", summaries/paid/free/nicknames=" + summaries.get() + "/" + paid.get() + "/" + free.get() + "/" + nicknames.get());
+
+            // 2) The old transport may ignore interruption until its read returns.
+            JSONArray six = new JSONArray();
+            for (int i = 0; i < 6; i++) {
+                six.put(new JSONObject().put("id", "p-" + i).put("name", "P " + i).put("token", "ptok-" + i));
+            }
+            wbProvider.put("accounts", six);
+            CountDownLatch releaseSlow = new CountDownLatch(1);
+            CountDownLatch cancelled = new CountDownLatch(2), oldReadsExited = new CountDownLatch(2);
+            java.util.concurrent.atomic.AtomicBoolean retry = new java.util.concurrent.atomic.AtomicBoolean();
+            peak.set(0);
+            gateway.setBillingTimeoutForTest(700L);
+            gateway.setProviderBillingTransportForTest((id, a) -> {
+                int idx = Integer.parseInt(a.getString("id").substring(2));
+                boolean slow = !retry.get() && (idx == 0 || idx == 3);
+                peak.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
+                try {
+                    if (slow) {
+                        while (true) {
+                            try {
+                                check(releaseSlow.await(5, TimeUnit.SECONDS), "slow fixture was released");
+                                break;
+                            } catch (InterruptedException expected) { cancelled.countDown(); }
+                        }
+                    } else if (retry.get()) {
+                        Thread.sleep(80L);
+                    }
+                    return new JSONObject().put("kind", "allowance").put("scope", "account")
+                            .put("unit", "credits").put("remaining", slow ? 999 : 50 + idx).put("windows", new JSONArray());
+                } finally {
+                    inFlight.decrementAndGet();
+                    if (slow) oldReadsExited.countDown();
+                }
+            });
+            try {
+                NanoHTTPD.Response partialResp = gateway.serve(request("127.0.0.1", "GET", "fixture-auth", "workbuddy"));
+                check(partialResp.getStatus().getRequestStatus() == 200, "partial timeout returns 200, got " + partialResp.getStatus().getRequestStatus());
+                JSONArray partialOut = new JSONObject(ResponsesGatewayOfflineTest.read(partialResp.getData())).getJSONArray("accounts");
+                check(partialOut.length() == 6, "all 6 slots returned on partial timeout");
+                for (int i = 0; i < 6; i++) {
+                    JSONObject row = partialOut.getJSONObject(i);
+                    check(("p-" + i).equals(row.getString("accountId")), "partial order at " + i);
+                    if (i == 0 || i == 3) {
+                        check("unavailable".equals(row.optString("errorKind")), "slow account marked unavailable at " + i);
+                        check(!row.has("allowance"), "slow account has no allowance at " + i);
+                    } else {
+                        check(row.getJSONObject("allowance").getInt("remaining") == 50 + i, "fast account preserved at " + i);
+                    }
+                }
+                check(cancelled.await(1, TimeUnit.SECONDS) && inFlight.get() == 2, "cancelled reads are still blocked");
+                gateway.setBillingTimeoutForTest(0L);
+                retry.set(true);
+                NanoHTTPD.Response retryResp = gateway.serve(request("127.0.0.1", "GET", "fixture-auth", "workbuddy"));
+                check(retryResp.getStatus().getRequestStatus() == 200, "immediate retry returns 200 while old reads are blocked");
+                JSONArray retryRows = new JSONObject(ResponsesGatewayOfflineTest.read(retryResp.getData())).getJSONArray("accounts");
+                check(retryRows.length() == 6, "retry keeps every account");
+                for (int i = 0; i < retryRows.length(); i++) {
+                    check(retryRows.getJSONObject(i).getJSONObject("allowance").getInt("remaining") == 50 + i, "retry uses fresh result at " + i);
+                }
+                check(inFlight.get() == 2 && peak.get() <= 6, "old and new rounds share six slots, peak " + peak.get());
+            } finally {
+                releaseSlow.countDown();
+            }
+            check(oldReadsExited.await(2, TimeUnit.SECONDS), "previous round released both transport workers");
+
+            // 3) All accounts timing out must still return 504 Billing timed out.
+            JSONArray two = new JSONArray()
+                    .put(new JSONObject().put("id", "s-0").put("name", "S 0").put("token", "stok-0"))
+                    .put(new JSONObject().put("id", "s-1").put("name", "S 1").put("token", "stok-1"));
+            wbProvider.put("accounts", two);
+            CountDownLatch releaseAll = new CountDownLatch(1);
+            gateway.setBillingTimeoutForTest(250L);
+            gateway.setProviderBillingTransportForTest((id, a) -> {
+                releaseAll.await(5, TimeUnit.SECONDS);
+                return null;
+            });
+            try {
+                NanoHTTPD.Response allTimeoutResp = gateway.serve(request("127.0.0.1", "GET", "fixture-auth", "workbuddy"));
+                check(allTimeoutResp.getStatus().getRequestStatus() == 504, "all timeout returns 504, got " + allTimeoutResp.getStatus().getRequestStatus());
+            } finally {
+                releaseAll.countDown();
+            }
+        } finally {
+            gateway.stop();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         JSONObject provider=new JSONObject().put("id","qoder_cn").put("enabled",true)
             .put("models",new JSONArray().put("m").put("unknown"))
@@ -140,6 +294,7 @@ public final class ProviderBillingGatewayHttpTest {
         } finally { ZCodeGiftControl.setTestHooks(null,null); }
         miniProtocol();
         boundedBillingStop();
+        manyAccountsBoundedConcurrencyAndPartialTimeout();
         System.out.println("ProviderBillingGatewayHttpTest passed");
     }
 }

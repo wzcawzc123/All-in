@@ -56,10 +56,10 @@ public final class WorkBuddyAllowanceRegressionTest {
         }
         JSONObject p=new JSONObject().put("id","workbuddy").put("enabled",true).put("models",new JSONArray()).put("accounts",new JSONArray().put(account("a")).put(account("b")).put(account("key").put("type","api")));
         JSONObject cfg=new JSONObject().put("setup",new JSONObject().put("done",true)).put("providers",new JSONArray().put(p));
-        GatewayServer s=RoutingSetupOfflineTest.server(cfg);int[] count={0};
-        s.setVendorConnectionsForTests(u->{try{count[0]++;return new Conn(u,sum(pkg(100,0,100))){public int getResponseCode(){return "uid-b".equals(getRequestProperty("X-User-Id"))?503:200;}};}catch(Exception e){throw new IOException(e);}});
+        GatewayServer s=RoutingSetupOfflineTest.server(cfg);java.util.concurrent.atomic.AtomicInteger count = new java.util.concurrent.atomic.AtomicInteger();
+        s.setVendorConnectionsForTests(u->{try{count.incrementAndGet();return new Conn(u,sum(pkg(100,0,100))){public int getResponseCode(){return "uid-b".equals(getRequestProperty("X-User-Id"))?503:200;}};}catch(Exception e){throw new IOException(e);}});
         JSONObject result=ask(s,"workbuddy");JSONArray rows=result.getJSONArray("accounts");
-        check(count[0]==2,"actual meter for each oauth, never static key");
+        check(count.get()==2,"actual meter for each oauth, never static key");
         check(rows.length()==3 && rows.getJSONObject(0).getJSONObject("allowance").getDouble("remaining")==100,"actual gateway success instead of not_provided");
         check(rows.getJSONObject(0).getJSONObject("allowance").getJSONArray("windows").getJSONObject(0).getDouble("remaining")==100,"safe allowance retains credit windows");
         check(rows.getJSONObject(1).getString("errorKind").equals("unavailable"),"partial error independent");
