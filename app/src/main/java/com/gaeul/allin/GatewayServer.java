@@ -14853,10 +14853,14 @@ public class GatewayServer extends NanoHTTPD {
                     else if(!immediatelyReady.isEmpty()) eligible=immediatelyReady;
                     if (eligible.isEmpty()) eligible = resting;
                     if (eligible.isEmpty()) break;
-                    // 额度预检排序：有额度优先，0 额度垫底（不硬排除，保留兜底）
+                    // 额度预检：pickAndReserve 只按负载选、忽略列表顺序，所以这里直接收敛候选集——
+                    // 存在已确认有额度的账号时，排除已确认 0 额度的账号；全 0 或无读数时不排除（兜底）。
                     refreshAllowanceCreditsAsync();
-                    try { eligible.sort((a,b)->Double.compare(allowanceCreditRank(b),allowanceCreditRank(a))); }
-                    catch(RuntimeException ignored) { }
+                    try {
+                        boolean funded=false;
+                        for (RouteTarget c : eligible) if (allowanceCreditRank(c) >= 1e10) { funded=true; break; }
+                        if (funded && eligible.size() > 1) eligible.removeIf(c -> allowanceCreditRank(c) == 0);
+                    } catch (RuntimeException ignored) { }
                     List<String> refs = new ArrayList<String>();
                     for (RouteTarget candidate : eligible) refs.add(recentRef(candidate));
                     if(preferredRoute!=null && eligible.contains(preferredRoute)) selectedLease=RECENT_USAGE.reserve(recentRef(preferredRoute));
