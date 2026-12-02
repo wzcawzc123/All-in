@@ -14923,7 +14923,7 @@ public class GatewayServer extends NanoHTTPD {
                     // UNKNOWN_EXECUTION 仍不重放——那种情况上游可能已经执行，重放会重复扣费。
                     if (!remaining.isEmpty()
                             && (last.failure == null || last.failure.kind != UpstreamFailure.Kind.UNKNOWN_EXECUTION)
-                            && quotaExhausted(last.status, last.body)) {
+                            && (quotaExhausted(last.status, last.body) || cooldownRejection)) {
                         rest(target, last.status);
                         if (selectedLease != null) { selectedLease.cancel(); selectedLease = null; }
                         // XunE fix: 必须跳出内层重试循环（while(true)），让外层候选循环轮到下一个账号；
@@ -15916,6 +15916,22 @@ public class GatewayServer extends NanoHTTPD {
      *
      *  刻意排除：401（凭据失效，换号无意义）、5xx（上游故障，交给 retryable）、
      *  上下文超长（换谁都一样）。 */
+    /** 结构化额度拒绝：必须带 code 或 type（能归因到账号），且语义指向额度/限流；模糊 429 不算。 */
+    private static boolean structuredQuotaRefusal(int status, String body) {
+        if (status != 402 && status != 429) return false;
+        try {
+            JSONObject root = new JSONObject(body), e = root.optJSONObject("error");
+            if (e == null) return false;
+            String code = e.optString("code", "").trim(), type = e.optString("type", "").trim();
+            if (code.isEmpty() && type.isEmpty()) return false;
+            String hay = (code + " " + type + " " + e.optString("msg", "") + " " + e.optString("message", ""))
+                    .toLowerCase(java.util.Locale.ROOT);
+            for (String term : new String[]{"14018", "quota", "credit", "insufficient", "exhausted",
+                    "rate_limit", "\u989d\u5ea6", "\u7528\u5c3d", "\u79ef\u5206", "\u4f59\u989d"})
+                if (hay.contains(term)) return true;
+            return false;
+        } catch (Exception malformed) { return false; }
+    }
     private static boolean quotaExhausted(int status, String body) {
         if (status != 400 && status != 402 && status != 403 && status != 422 && status != 429)
             return false;
@@ -17306,7 +17322,10 @@ public class GatewayServer extends NanoHTTPD {
             preReadError = error.safe;
             // Only a complete, structured capacity rejection proves no inference ran.
             // All ambiguous responses and signature/enterprise 400 paths retain markSent's fence.
-            if(error.complete && PatiencePolicy.rejection(target.providerId,statusCode,error.safe)) out.stopFallback=false;
+            // 14018（额度已用尽）不在 PatiencePolicy 白名单；结构化的额度拒绝也应清 stopFallback。
+            // 必须带 code/type（可归因）——只在 message 里出现 quota 字样属模糊 429，按上游策略不换号。
+            if(error.complete && (PatiencePolicy.rejection(target.providerId,statusCode,error.safe)
+                    || structuredQuotaRefusal(statusCode,error.safe))) out.stopFallback=false;
             JSONObject candidate = null;
             if (error.complete && statusCode == 400 && (request == null || request.mayContinueAfterRejection()))
                 candidate = compat.next(statusCode, error.raw);
