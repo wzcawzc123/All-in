@@ -14923,7 +14923,8 @@ public class GatewayServer extends NanoHTTPD {
                     // UNKNOWN_EXECUTION 仍不重放——那种情况上游可能已经执行，重放会重复扣费。
                     if (!remaining.isEmpty()
                             && (last.failure == null || last.failure.kind != UpstreamFailure.Kind.UNKNOWN_EXECUTION)
-                            && (quotaExhausted(last.status, last.body) || cooldownRejection)) {
+                            && (quotaExhausted(last.status, last.body) || cooldownRejection
+                                || PatiencePolicy.rejection(target.providerId, last.status, last.body))) {
                         rest(target, last.status);
                         if (selectedLease != null) { selectedLease.cancel(); selectedLease = null; }
                         // XunE fix: 必须跳出内层重试循环（while(true)），让外层候选循环轮到下一个账号；
