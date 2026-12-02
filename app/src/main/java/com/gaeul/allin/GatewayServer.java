@@ -13895,13 +13895,21 @@ public class GatewayServer extends NanoHTTPD {
         return null;
     }
 
-    /** 选号排序权重：有额度最高，无读数居中，额度为 0 垫底。 */
+    /** 低于该值视为接近耗尽：上游对余额不足的账号直接拒（如 raccoon 400/1000007）。 */
+    private static final double CREDIT_COMFORT_FLOOR = 100;
+
+    /**
+     * 额度分档：3=充足、2=无读数（不据此判断）、1=接近耗尽、0=已耗尽。
+     * 只分"有/无"不够——raccoon 实测 99/92/90 会直接 1000007 拒，
+     * 而 1100/2499/2919 正常，必须按量分层才能选到真能用的号。
+     */
     private double allowanceCreditRank(RouteTarget t) {
         if (t==null || t.account==null || !java.util.Arrays.asList(CREDIT_PROBE_PROVIDERS).contains(t.providerId))
-            return 1e9;
+            return 2;
         Double v=allowanceCredits.get(t.providerId+"|"+CredentialIdentity.credential(t.providerId,t.baseUrl,null,t.account,t.apiKey));
-        if (v==null) return 1e9;
-        return v>0?1e10:0;
+        if (v==null) return 2;
+        if (v<=0) return 0;
+        return v<CREDIT_COMFORT_FLOOR?1:3;
     }
     private java.util.concurrent.ConcurrentHashMap<String,Long> conversationRefusals;
     private synchronized java.util.concurrent.ConcurrentHashMap<String,Long> conversationRefusals() {
@@ -14858,8 +14866,9 @@ public class GatewayServer extends NanoHTTPD {
                     refreshAllowanceCreditsAsync();
                     try {
                         boolean funded=false;
-                        for (RouteTarget c : eligible) if (allowanceCreditRank(c) >= 1e10) { funded=true; break; }
-                        if (funded && eligible.size() > 1) eligible.removeIf(c -> allowanceCreditRank(c) == 0);
+                        for (RouteTarget c : eligible) if (allowanceCreditRank(c) >= 3) { funded=true; break; }
+                        // 有额度充足的账号时，剔掉"已耗尽"和"接近耗尽"的（保留无读数与充足账号）
+                        if (funded && eligible.size() > 1) eligible.removeIf(c -> allowanceCreditRank(c) <= 1);
                     } catch (RuntimeException ignored) { }
                     List<String> refs = new ArrayList<String>();
                     for (RouteTarget candidate : eligible) refs.add(recentRef(candidate));
