@@ -13832,48 +13832,75 @@ public class GatewayServer extends NanoHTTPD {
         if(!preferred.equals(affinityAccountTarget(live)))return false;
         return accountRefusalWait(live)==0 && workBuddyQuotaReset(live,System.currentTimeMillis())==0;
     }
-    // WorkBuddy 额度预检：后台读各账号实时剩余额度（/billing/meter 的 TotalCredits），
-    // 选号时额度>0 的绝对优先、无读数次之、额度为 0 的垫底（仍保留兜底尝试）。
-    // 不猜重置时间：缓存 10 分钟自动过期重查，充值/重置后自动回归。
-    private final java.util.concurrent.ConcurrentHashMap<String,Double> wbCredits
+    // 额度预检：后台读各账号实时剩余额度，选号时"有额度 > 无读数 > 0 额度"排序。
+    // 只覆盖能拿到精确数值且接口轻的供应商（workbuddy / raccoon / loomy）；
+    // trae-cn、zcode 的接口拿不到剩余数值，继续靠"撞了冷却"兜底。
+    // 拒绝副作用：不调用会触发 token 刷新的重路径，只做纯读。
+    private final java.util.concurrent.ConcurrentHashMap<String,Double> allowanceCredits
             = new java.util.concurrent.ConcurrentHashMap<>();
-    private volatile long wbCreditsAt;
-    private volatile boolean wbCreditsRunning;
-    private void refreshWorkBuddyCreditsAsync() {
+    private volatile long allowanceCreditsAt;
+    private volatile boolean allowanceCreditsRunning;
+    private static final String[] CREDIT_PROBE_PROVIDERS = {"workbuddy", "workbuddy-ai", "raccoon", "loomy"};
+
+    private void refreshAllowanceCreditsAsync() {
         long now=System.currentTimeMillis();
-        if (wbCreditsRunning || now-wbCreditsAt < 10L*60L*1000L) return;
-        wbCreditsRunning=true;
+        if (allowanceCreditsRunning || now-allowanceCreditsAt < 10L*60L*1000L) return;
+        allowanceCreditsRunning=true;
         Thread worker=new Thread(()->{
             try {
-                JSONObject provider=getProviderById("workbuddy");
-                JSONArray accounts=provider==null?null:provider.optJSONArray("accounts");
-                String base=provider==null?"":provider.optString("baseUrl","");
-                for(int i=0;accounts!=null && i<accounts.length();i++) {
-                    JSONObject a=accounts.optJSONObject(i);
-                    if(a==null || !AccountGenerations.enabled(a)) continue;
-                    String access=a.optString("access",a.optString("token",""));
-                    if(access.isEmpty()) continue;
-                    String key=CredentialIdentity.credential("workbuddy",base,null,a,access);
-                    try {
-                        JSONObject allowance=WorkBuddyAllowance.fetch("workbuddy",a,this::openVendorConnection,false);
-                        if(allowance!=null) {
-                            double remaining=allowance.optDouble("remaining",0);
-                            if(Double.isFinite(remaining) && remaining>=0) wbCredits.put(key,remaining);
-                        }
-                    } catch(Exception ignored) { }
+                for (String id : CREDIT_PROBE_PROVIDERS) {
+                    JSONObject provider=getProviderById(id);
+                    JSONArray accounts=provider==null?null:provider.optJSONArray("accounts");
+                    if (accounts==null) continue;
+                    String base=provider.optString("baseUrl","");
+                    for (int i=0;i<accounts.length();i++) {
+                        JSONObject a=accounts.optJSONObject(i);
+                        if (a==null || !AccountGenerations.enabled(a)) continue;
+                        String key=id+"|"+CredentialIdentity.credential(id,base,null,a,storedAccess(a));
+                        try {
+                            Double remaining=probeAllowanceCredits(id,a);
+                            if (remaining!=null && Double.isFinite(remaining) && remaining>=0) allowanceCredits.put(key,remaining);
+                        } catch (Exception ignored) { }
+                    }
                 }
-                wbCreditsAt=System.currentTimeMillis();
-            } finally { wbCreditsRunning=false; }
-        },"wb-credits");
+                allowanceCreditsAt=System.currentTimeMillis();
+            } finally { allowanceCreditsRunning=false; }
+        },"allowance-credits");
         worker.setDaemon(true);worker.start();
     }
+
+    /** 纯读额度：不刷新 token、不改配置、不写凭据。拿不到数值返回 null。 */
+    private Double probeAllowanceCredits(String providerId, JSONObject account) throws Exception {
+        String access=storedAccess(account);
+        if (access.isEmpty()) return null;
+        if ("loomy".equals(providerId)) {
+            LoomyAuth.Wallets w=loomyApi().usage(access);
+            if (w==null) return null;
+            if (w.dailyRemaining!=null) return w.dailyRemaining;
+            if (w.daily!=null) return w.daily;
+            return w.permanent;
+        }
+        if ("raccoon".equals(providerId)) {
+            String id=account.optString("id","");
+            if (id.isEmpty()) return null;
+            RaccoonAccountService.Balance b=raccoonApi(id,access).balanceDetail();
+            return b==null?null:(double)b.available;
+        }
+        if ("workbuddy".equals(providerId) || "workbuddy-ai".equals(providerId)) {
+            JSONObject allowance=WorkBuddyAllowance.fetch(providerId,account,this::openVendorConnection,false);
+            if (allowance==null) return null;
+            double remaining=allowance.optDouble("remaining",Double.NaN);
+            return Double.isFinite(remaining)?remaining:null;
+        }
+        return null;
+    }
+
     /** 选号排序权重：有额度最高，无读数居中，额度为 0 垫底。 */
-    private double workBuddyCreditRank(RouteTarget t) {
-        if(t==null || !("workbuddy".equals(t.providerId) || "workbuddy-ai".equals(t.providerId)))
+    private double allowanceCreditRank(RouteTarget t) {
+        if (t==null || t.account==null || !java.util.Arrays.asList(CREDIT_PROBE_PROVIDERS).contains(t.providerId))
             return 1e9;
-        String key=CredentialIdentity.credential(t.providerId,t.baseUrl,null,t.account,t.apiKey);
-        Double v=wbCredits.get(key);
-        if(v==null) return 1e9;
+        Double v=allowanceCredits.get(t.providerId+"|"+CredentialIdentity.credential(t.providerId,t.baseUrl,null,t.account,t.apiKey));
+        if (v==null) return 1e9;
         return v>0?1e10:0;
     }
     private java.util.concurrent.ConcurrentHashMap<String,Long> conversationRefusals;
@@ -14827,8 +14854,8 @@ public class GatewayServer extends NanoHTTPD {
                     if (eligible.isEmpty()) eligible = resting;
                     if (eligible.isEmpty()) break;
                     // 额度预检排序：有额度优先，0 额度垫底（不硬排除，保留兜底）
-                    refreshWorkBuddyCreditsAsync();
-                    try { eligible.sort((a,b)->Double.compare(workBuddyCreditRank(b),workBuddyCreditRank(a))); }
+                    refreshAllowanceCreditsAsync();
+                    try { eligible.sort((a,b)->Double.compare(allowanceCreditRank(b),allowanceCreditRank(a))); }
                     catch(RuntimeException ignored) { }
                     List<String> refs = new ArrayList<String>();
                     for (RouteTarget candidate : eligible) refs.add(recentRef(candidate));
