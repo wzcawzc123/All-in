@@ -13887,7 +13887,7 @@ public class GatewayServer extends NanoHTTPD {
             return b==null?null:(double)b.available;
         }
         if ("workbuddy".equals(providerId) || "workbuddy-ai".equals(providerId)) {
-            JSONObject allowance=WorkBuddyAllowance.fetch(providerId,account,this::openVendorConnection,false);
+            JSONObject allowance=WorkBuddyAllowance.fetch(providerId,account,this::openBillingConnection,false);
             if (allowance==null) return null;
             double remaining=allowance.optDouble("remaining",Double.NaN);
             return Double.isFinite(remaining)?remaining:null;
