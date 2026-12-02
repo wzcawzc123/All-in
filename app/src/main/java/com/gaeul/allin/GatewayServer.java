@@ -14911,7 +14911,12 @@ public class GatewayServer extends NanoHTTPD {
                     }
                     terminalStatus = last.status > 0 ? last.status : 502;
                     terminalError = last.body == null ? "upstream failed" : last.body;
-                    if (!enabled || (last.localRejection && !last.zcodePlanDenied && !(request!=null && request.accountConversation && accountSwitchAllowed(last))) || last.protocolFailure) return last.response;
+                    // preflight rate-limit 冷却拦截（请求未发出，零执行风险）允许换号：
+                    // 冷却中的账号不该把整次请求拖死，健康账号就在候选里。
+                    // 与上游「模糊 429 不重放」不冲突——那条约束针对已发出请求的上游响应。
+                    boolean cooldownRejection = last.localRejection && last.status == 429
+                            && last.body != null && last.body.contains("rate-limit cooldown");
+                    if (!enabled || (last.localRejection && !cooldownRejection && !last.zcodePlanDenied && !(request!=null && request.accountConversation && accountSwitchAllowed(last))) || last.protocolFailure) return last.response;
                     // XunE: 通用额度耗尽换号。放在所有供应商专属的「已发送即终止」规则之前，
                     // 让 raccoon / loomy / zcode / trae-cn / minimax / catpaw 等一视同仁：
                     // 只要上游是明确拒绝（未执行）且理由是额度/余额，就冷却这个账号并换下一个。
