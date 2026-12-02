@@ -13848,7 +13848,10 @@ public class GatewayServer extends NanoHTTPD {
         if(java.util.Arrays.asList("trae-cn","doubao-work","qoder_cn","raccoon","loomy","cline","catpaw","github-copilot","minimax-code").contains(target.providerId))return;
         long now=System.currentTimeMillis();String hint=attempt.retryAfter;
         if(hint==null && attempt.response!=null)hint=attempt.response.getHeader("Retry-After");
-        long until=Math.min(now+CooldownFeedback.MAX_MS,CommercialKeyPool.retryAfterDeadline(hint,now,REST_QUOTA_MS));
+        boolean quota = (attempt.status == 429 || attempt.status == 402)
+                && (quotaExhausted(attempt.status, attempt.body) || WorkBuddyQuotaCooldown.creditExhausted(attempt.body));
+        long until=Math.min(now+CooldownFeedback.MAX_MS,
+                CommercialKeyPool.retryAfterDeadline(hint,now, quota ? ACCOUNT_QUOTA_MS : REST_QUOTA_MS));
         java.util.concurrent.ConcurrentHashMap<String,Long> holds=conversationRefusals();
         if(holds.size()>=4096)holds.entrySet().removeIf(row->row.getValue()<=now);
         String key=restKeyOf(target);if(holds.size()<4096 || holds.containsKey(key))holds.merge(key,until,Math::max);
@@ -14711,6 +14714,16 @@ public class GatewayServer extends NanoHTTPD {
                         long wait=accountRefusalWait(candidate);
                         if(wait>0) {cooled=true;earliest=Math.min(earliest,quotaCheckAt+wait);it.remove();continue;}
                     }
+                    // 选号阶段就跳过仍在冷却的账号：401/429/额度冷却期间不该被选中再撞一次。
+                    long rateWait = preflightRateWait(candidate);
+                    if (rateWait > 0) {
+                        if (quotaCheckAt + rateWait < earliestWorkBuddyReset) {
+                            earliestWorkBuddyReset = quotaCheckAt + rateWait;
+                            earliestWorkBuddyTarget = candidate;
+                        }
+                        it.remove();
+                        if (!enabled) { remaining.clear(); break; }
+                    }
                     long reset = workBuddyQuotaReset(candidate, quotaCheckAt);
                     if (reset > 0) {
                         if (reset < earliestWorkBuddyReset) {
@@ -14925,7 +14938,7 @@ public class GatewayServer extends NanoHTTPD {
                             && (last.failure == null || last.failure.kind != UpstreamFailure.Kind.UNKNOWN_EXECUTION)
                             && (quotaExhausted(last.status, last.body) || cooldownRejection
                                 || PatiencePolicy.rejection(target.providerId, last.status, last.body))) {
-                        rest(target, last.status);
+                        rest(target, last.status, last.body);
                         if (selectedLease != null) { selectedLease.cancel(); selectedLease = null; }
                         // XunE fix: 必须跳出内层重试循环（while(true)），让外层候选循环轮到下一个账号；
                         // 原来的 continue 只是重试同一账号，额度耗尽时会打满 maxAttempts 后 503。
@@ -14975,7 +14988,7 @@ public class GatewayServer extends NanoHTTPD {
                     if (last.status<=0 && last.sent) return last.response;
                     if (last.failure!=null && (last.failure.kind==UpstreamFailure.Kind.PROXY || last.failure.kind==UpstreamFailure.Kind.UNKNOWN_EXECUTION)) return last.response;
                     if (!retryable(last.status, last.body)) return last.response;
-                    rest(target, last.status);
+                    rest(target, last.status, last.body);
                     break;
                 }
                 if (exhausted) break;
@@ -15728,6 +15741,9 @@ public class GatewayServer extends NanoHTTPD {
     private static final java.util.concurrent.atomic.AtomicLong REST_SWEEP_AFTER = new java.util.concurrent.atomic.AtomicLong();
     private static final long COOLDOWN_SWEEP_INTERVAL_MS = 60_000;
     private static final long REST_QUOTA_MS = 60L * 1000L;
+    /** 额度类拒绝（quota/14018/额度用尽）的账号冷却：不猜重置时间，固定 30 分钟；
+     *  期间选号跳过该账号，到期自动重试（撞了会续）。 */
+    private static final long ACCOUNT_QUOTA_MS = 30L * 60L * 1000L;
     /** 其它失败（5xx/网络/403/404/408）：短暂回避 */
     private static final long REST_FAIL_MS = 30L * 1000L;
 
@@ -15884,9 +15900,12 @@ public class GatewayServer extends NanoHTTPD {
         r.addHeader("X-AllIn-Cooldown-Until",Long.toString(body.getJSONObject("error").optLong("cooldown_until")));
         try{previous.close();}catch(IOException ignored){}return r;
     }
-    private void rest(RouteTarget t, int status) {
+    private void rest(RouteTarget t, int status) { rest(t, status, null); }
+    private void rest(RouteTarget t, int status, String body) {
         if (t == null) return;
-        long ms = (status == 429 || status == 402) ? REST_QUOTA_MS : REST_FAIL_MS;
+        boolean quota = (status == 429 || status == 402)
+                && (quotaExhausted(status, body) || WorkBuddyQuotaCooldown.creditExhausted(body));
+        long ms = quota ? ACCOUNT_QUOTA_MS : (status == 429 || status == 402) ? REST_QUOTA_MS : REST_FAIL_MS;
         String key = restKeyOf(t);
         long now = System.currentTimeMillis();
         sweepExpiredRests(now);
